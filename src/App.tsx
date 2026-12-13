@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  BookOpen,
   FileCode2,
   FlaskConical,
   Lock,
@@ -19,12 +20,21 @@ import { AccessControlView } from './components/AccessControlView.tsx';
 import { AuditView } from './components/AuditView.tsx';
 import { CveRadarView, type CveMonitorSnapshot } from './components/CveRadarView.tsx';
 import { DeployConfigView } from './components/DeployConfigView.tsx';
+import { InstallManualView } from './components/InstallManualView.tsx';
 import { NetworkTopologyCard } from './components/NetworkTopologyCard.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { SimulatorView } from './components/SimulatorView.tsx';
 import type { DynamicPatchRule, WafConfig, WafTelemetryState } from './types/waf.ts';
 
-type NavTab = 'overview' | 'access' | 'cve' | 'simulator' | 'topology' | 'deploy' | 'audit';
+type NavTab =
+  | 'overview'
+  | 'access'
+  | 'cve'
+  | 'simulator'
+  | 'topology'
+  | 'manual'
+  | 'deploy'
+  | 'audit';
 
 interface NavGroup {
   section: string;
@@ -50,6 +60,7 @@ const NAV_GROUPS: NavGroup[] = [
     section: 'Infraestrutura & Deploy',
     items: [
       { id: 'topology', label: 'Topologia NAT & Drop-in', icon: Network },
+      { id: 'manual', label: 'Manual de Instalação', icon: BookOpen },
       { id: 'deploy', label: 'Pacote Deploy v2', icon: FileCode2 },
       { id: 'audit', label: 'Auditoria do Guia', icon: ShieldAlert },
     ],
@@ -525,6 +536,9 @@ export default function App() {
                   onUpdateConfig={handleUpdateConfig}
                   onNavigateDeploy={() => setActiveTab('deploy')}
                 />
+              )}
+              {activeTab === 'manual' && (
+                <InstallManualView config={state.config} onNavigate={setActiveTab} />
               )}
               {activeTab === 'deploy' && (
                 <DeployConfigView state={state} onUpdateConfig={handleUpdateConfig} />

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Check, Copy, Download } from 'lucide-react';
-import { generateWafbotBundle } from '../lib/bundleGenerator.ts';
+import { Check, Copy, Download, Package } from 'lucide-react';
+import { generatePackInstallerScript, generateWafbotBundle } from '../lib/bundleGenerator.ts';
 import type { WafConfig, WafTelemetryState } from '../types/waf.ts';
 
 interface DeployConfigViewProps {
@@ -175,7 +175,7 @@ export function DeployConfigView({ state, onUpdateConfig }: DeployConfigViewProp
               {activeFile.summary}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => handleCopyFile(activeFile.content, activeFile.path)}
@@ -196,10 +196,20 @@ export function DeployConfigView({ state, onUpdateConfig }: DeployConfigViewProp
             <button
               type="button"
               onClick={() => handleDownloadFile(activeFile.path, activeFile.content)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
-              Descarregar
+              Descarregar Ficheiro
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                handleDownloadFile('wafbot-pack.sh', generatePackInstallerScript(bundleFiles))
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap"
+            >
+              <Package className="h-3.5 w-3.5" />
+              Descarregar Pacote Único (.sh)
             </button>
           </div>
         </div>

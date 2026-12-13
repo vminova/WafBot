@@ -1123,7 +1123,163 @@ curl -sS -X POST http://127.0.0.1:8000/unban \\
 echo ""
 `;
 
+  const manualMd = `# Manual de Instalação Wafbot v2 (Drop-in-Place · 2 IIS :443)
+
+## Topologia de Referência
+- **Firewall / Gateway pfSense:** ${config.pfsenseUrl}
+- **IIS Servidor 1 (~10 DNS):** ${config.iis1Protocol}://${config.iisIp}:${config.iis1Port}
+- **IIS Servidor 2 (~10 DNS):** ${config.iis2Protocol}://${config.iis2Ip}:${config.iis2Port}
+- **LXC Wafbot (Proxmox):**
+  - IP Principal (Gestão UI :3443 / API pfSense): ${config.wafLxcIp}/24
+  - VIP 1 (Destino NAT 1 - ${config.wanIp1}:${config.natPort1}): ${config.wafVip1}/24
+  - VIP 2 (Destino NAT 2 - ${config.wanIp2}:${config.natPort2}): ${config.wafVip2}/24
+- **Sub-rede Admin (UI apenas interna):** ${config.adminLanCidr}
+
+---
+
+## Passo 1 · Criar LXC no Proxmox & Configurar os 3 IPs
+1. Criar container LXC **Ubuntu 24.04 LTS** (2 vCPU, 2 GB RAM, 16 GB disco, Bridge ligada à VLAN 10.0.100.x).
+2. Configurar os 3 IPs na interface \`eth0\` (ex: \`/etc/netplan/50-cloud-init.yaml\`):
+\`\`\`yaml
+network:
+  version: 2
+  ethernets:
+    eth0:
+      addresses:
+        - ${config.wafLxcIp}/24
+        - ${config.wafVip1}/24
+        - ${config.wafVip2}/24
+      routes:
+        - to: default
+          via: 10.0.100.254
+      nameservers:
+        addresses: [10.0.100.254, 1.1.1.1]
+\`\`\`
+3. Aplicar rede: \`netplan apply\` e confirmar com \`ip -4 addr show eth0\`.
+
+---
+
+## Passo 2 · Publicar no Git & Instalar na LXC via Git
+
+### 2A. Criar o repositório Git (com o \`wafbot-pack.sh\` descarregado)
+\`\`\`bash
+mkdir -p ai-waf-iis && cd ai-waf-iis
+bash ~/Downloads/wafbot-pack.sh
+git init -b main
+git add .
+git commit -m "Wafbot v2: configuracao inicial (2 IIS :443)"
+git remote add origin https://SEU-GIT/ai-waf-iis.git
+git push -u origin main
+\`\`\`
+
+### 2B. Na LXC Proxmox: ir buscar tudo ao Git e instalar
+\`\`\`bash
+apt-get update && apt-get install -y git
+git clone https://SEU-GIT/ai-waf-iis.git /opt/ai-waf-iis
+cd /opt/ai-waf-iis
+chmod +x setup.sh import_iis_certs.sh unban.sh
+./setup.sh            # instala OpenResty, Redis, Python e cria o .env
+nano .env             # preencher PFSENSE_TOKEN e PFSENSE_VERIFY_TLS=false
+./setup.sh            # aplica configuracao e arranca ai-waf + openresty
+\`\`\`
+
+### 2C. (Opcional) Auto-Deploy contínuo a partir do Git (Cron 2 em 2 min)
+\`\`\`bash
+(crontab -l 2>/dev/null; echo '*/2 * * * * cd /opt/ai-waf-iis && git fetch origin main && [ "$(git rev-parse HEAD)" != "$(git rev-parse @{u})" ] && ./setup.sh >> /var/log/ai-waf-deploy.log 2>&1') | crontab -
+\`\`\`
+Em \`.env\`, preencher:
+- \`PFSENSE_TOKEN\` (chave da REST API da pfSense)
+- \`PFSENSE_VERIFY_TLS=false\` (se a interface web da pfSense usar certificado auto-assinado)
+- Manter \`SHADOW_MODE=true\` inicialmente para arranque sem bloqueios acidentais.
+
+---
+
+## Passo 3 · Validar Serviços & Exportar os ~20 Certificados dos IIS (.pfx)
+\`\`\`bash
+systemctl status ai-waf openresty redis-server --no-pager
+\`\`\`
+Nos dois servidores Windows IIS (PowerShell como Administrador):
+\`\`\`powershell
+mkdir C:\\pfx_export
+$pw = ConvertTo-SecureString "SenhaTemp123!" -Force -AsPlainText
+Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForEach-Object {
+  $name = ($_.FriendlyName -replace '[^a-zA-Z0-9.-]', '_')
+  if (-not $name) { $name = $_.Thumbprint }
+  Export-PfxCertificate -Cert $_ -FilePath "C:\\pfx_export\\$name.pfx" -Password $pw
+}
+\`\`\`
+Copiar os \`.pfx\` de ambos os IIS para \`/tmp/pfx/\` na LXC (via \`scp\`) e executar:
+\`\`\`bash
+cd /opt/ai-waf-iis
+./import_iis_certs.sh /tmp/pfx/
+rm -rf /tmp/pfx
+\`\`\`
+
+---
+
+## Passo 4 · Pré-Validar na LXC ANTES de Alterar o NAT na pfSense
+Testar localmente na LXC para os dois VIPs (substituir pelos teus domínios reais):
+\`\`\`bash
+curl -Ik --resolve dominio-iis1.pt:${config.natPort1}:${config.wafVip1} https://dominio-iis1.pt:${config.natPort1}/
+curl -Ik --resolve dominio-iis2.pt:${config.natPort2}:${config.wafVip2} https://dominio-iis2.pt:${config.natPort2}/
+\`\`\`
+
+---
+
+## Passo 5 · Configurar pfSense (${config.pfsenseUrl}) & Fazer Cutover
+1. **Firewall ➔ Aliases:** Criar Alias \`${config.pfsenseAlias}\` do tipo \`Host(s)\`.
+2. **Firewall ➔ Rules ➔ WAN (Topo):** Criar regra \`Block\` com **Source:** \`${config.pfsenseAlias}\`, **Destination:** \`any\`.
+3. **System ➔ REST API ➔ Keys:** Gerar chave API para \`${config.pfsenseApiVersion}\` e colocar no \`.env\`.
+4. **Firewall ➔ NAT ➔ Port Forward (Drop-in-Place):**
+   - **Regra NAT 1** (${config.wanIp1}:${config.natPort1}): mudar apenas *Redirect target IP* de \`${config.iisIp}\` para **\`${config.wafVip1}\`**
+   - **Regra NAT 2** (${config.wanIp2}:${config.natPort2}): mudar apenas *Redirect target IP* de \`${config.iis2Ip}\` para **\`${config.wafVip2}\`**
+   - **NUNCA** criar NAT para as portas \`:3000\`, \`:3443\` ou \`:8000\`.
+
+---
+
+## Passo 6 · Validar & Ativar Bloqueio Real
+1. Monitorizar em tempo real:
+\`\`\`bash
+journalctl -u ai-waf -f
+\`\`\`
+2. Quando os sites estiverem a responder normal e o modelo atingir warm-up (\`${config.minWarmupSamples}\` amostras):
+\`\`\`bash
+sed -i 's/^SHADOW_MODE=true/SHADOW_MODE=false/' /opt/ai-waf-iis/.env
+systemctl restart ai-waf
+\`\`\`
+3. Nos 2 IIS (Windows Firewall), restringir a porta \`${config.iis1Port}\`/\`${config.iis2Port}\` para aceitar ligações **apenas** de \`${config.wafLxcIp}\` (impede bypass direto).
+
+---
+
+## Operação Diária & Rollback (10s)
+- Listar IPs banidos: \`./unban.sh --list\`
+- Desbloquear um IP: \`./unban.sh <IP>\` (ou \`./unban.sh <IP> --allow\`)
+- **Rollback imediato:** Na pfSense, repor o *Redirect target IP* das 2 regras NAT para \`${config.iisIp}\` e \`${config.iis2Ip}\`.
+`;
+
+  const gitignoreFile = `.env
+venv/
+__pycache__/
+*.pyc
+*.pfx
+*.PFX
+*.log
+.DS_Store
+`;
+
   return [
+    {
+      path: 'MANUAL_INSTALACAO.md',
+      language: 'text',
+      summary: 'Manual passo-a-passo completo (Proxmox LXC, Git deploy, 3 IPs, exportação PFX dos IIS, pfSense NAT e rollback).',
+      content: manualMd,
+    },
+    {
+      path: '.gitignore',
+      language: 'text',
+      summary: 'Protege .env (segredos), venv/ e certificados .pfx para o git pull --ff-only nunca falhar.',
+      content: gitignoreFile,
+    },
     {
       path: 'nginx/nginx.conf',
       language: 'nginx',
@@ -1145,7 +1301,7 @@ echo ""
     {
       path: 'setup.sh',
       language: 'bash',
-      summary: 'Instalador preparado para 2 VIPs LXC e cutover sem downtime (TLS pronto antes de alterar o NAT na pfSense).',
+      summary: 'Instalador preparado para Git pull, 2 VIPs LXC e cutover sem downtime (TLS pronto antes de alterar o NAT na pfSense).',
       content: setupSh,
     },
     {
@@ -1186,3 +1342,51 @@ echo ""
     },
   ];
 }
+
+export function generatePackInstallerScript(files: GeneratedFile[]): string {
+  const dirs = Array.from(
+    new Set(
+      files
+        .map((f) => {
+          const parts = f.path.split('/');
+          return parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+        })
+        .filter(Boolean)
+    )
+  ).sort();
+
+  const lines: string[] = [
+    '#!/bin/bash',
+    'set -euo pipefail',
+    '',
+    'echo "==> A extrair pacote Wafbot v2 no diretório atual: $(pwd)"',
+  ];
+
+  if (dirs.length > 0) {
+    lines.push(`mkdir -p ${dirs.map((d) => `"${d}"`).join(' ')}`);
+  }
+  lines.push('');
+
+  files.forEach((file, idx) => {
+    let delimiter = `__WAFBOT_EOF_${idx}__`;
+    while (file.content.includes(delimiter)) {
+      delimiter += '_X';
+    }
+    const normalized = file.content.endsWith('\n') ? file.content : `${file.content}\n`;
+    lines.push(`cat << '${delimiter}' > "${file.path}"`);
+    lines.push(normalized.slice(0, -1));
+    lines.push(delimiter);
+    lines.push('');
+  });
+
+  lines.push('chmod +x setup.sh import_iis_certs.sh unban.sh');
+  lines.push(`echo "==> Ficheiros extraídos com sucesso (${files.length} ficheiros)."`);
+  lines.push('echo "    Para publicar no Git:"');
+  lines.push('echo "      git init -b main && git add . && git commit -m \\"Wafbot v2\\""');
+  lines.push('echo "      git remote add origin <URL_DO_TEU_GIT> && git push -u origin main"');
+  lines.push('echo "    Ou para instalar direto nesta LXC: ./setup.sh"');
+  lines.push('');
+
+  return lines.join('\n');
+}
+
