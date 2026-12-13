@@ -1,6 +1,8 @@
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import { createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { WafbotEngine, validateRuleAgainstSandbox } from './src/lib/wafEngine.ts';
@@ -139,8 +141,195 @@ setInterval(() => {
   })();
 }, 300_000);
 
+const scrypt = promisify(scryptCallback);
+const AUTH_SESSION_COOKIE = 'wafbot_session';
+const AUTH_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 5;
+const sessions = new Map<string, { expiresAt: number; csrfToken: string }>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const adminUsername = process.env.WAFBOT_ADMIN_USERNAME ?? '';
+const adminPasswordHash = process.env.WAFBOT_ADMIN_PASSWORD_HASH ?? '';
+const sessionSecret = process.env.WAFBOT_SESSION_SECRET ?? '';
+
+function safeEqual(left: string, right: string): boolean {
+  const leftBuffer = Buffer.from(left);
+  const rightBuffer = Buffer.from(right);
+  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+async function verifyPassword(password: string, encodedHash: string): Promise<boolean> {
+  const parts = encodedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  try {
+    const salt = Buffer.from(parts[1], 'base64url');
+    const expected = Buffer.from(parts[2], 'base64url');
+    if (salt.length < 16 || expected.length !== 64) return false;
+    const actual = (await scrypt(password, salt, expected.length)) as Buffer;
+    return timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+function createCsrfToken(sessionId: string): string {
+  return createHmac('sha256', sessionSecret).update(sessionId).digest('base64url');
+}
+
+function sessionIdFromRequest(req: express.Request): string | null {
+  const cookieHeader = req.headers.cookie ?? '';
+  for (const cookie of cookieHeader.split(';')) {
+    const [name, ...valueParts] = cookie.trim().split('=');
+    if (name === AUTH_SESSION_COOKIE) {
+      try {
+        return decodeURIComponent(valueParts.join('='));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function requestHasValidOrigin(req: express.Request): boolean {
+  const origin = req.get('origin');
+  if (!origin) return false;
+  try {
+    return new URL(origin).origin === `${req.protocol}://${req.get('host')}`;
+  } catch {
+    return false;
+  }
+}
+
+function setSessionCookie(res: express.Response, req: express.Request, sessionId: string, maxAge: number) {
+  const secure = req.secure ? '; Secure' : '';
+  res.append(
+    'Set-Cookie',
+    `${AUTH_SESSION_COOKIE}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`
+  );
+}
+
+function authConfigurationIsValid(): boolean {
+  return Boolean(
+    adminUsername &&
+      adminPasswordHash.startsWith('scrypt:') &&
+      Buffer.byteLength(sessionSecret) >= 32
+  );
+}
+
+function pruneAuthState(now: number): void {
+  for (const [id, session] of sessions) {
+    if (session.expiresAt <= now) sessions.delete(id);
+  }
+  for (const [ip, attempt] of loginAttempts) {
+    if (attempt.resetAt <= now) loginAttempts.delete(ip);
+  }
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 'loopback');
+  app.use('/api/auth/login', express.json({ limit: '8kb' }));
+
+  app.get('/api/auth/session', (req, res) => {
+    if (!authConfigurationIsValid()) {
+      res.status(503).json({ configured: false, authenticated: false });
+      return;
+    }
+    const sessionId = sessionIdFromRequest(req);
+    const session = sessionId ? sessions.get(sessionId) : undefined;
+    if (!session || session.expiresAt <= Date.now()) {
+      if (sessionId) sessions.delete(sessionId);
+      res.json({ configured: true, authenticated: false });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ configured: true, authenticated: true, username: adminUsername, csrfToken: session.csrfToken });
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    if (!requestHasValidOrigin(req)) {
+      res.status(403).json({ error: 'Origem da requisição inválida.' });
+      return;
+    }
+    if (!authConfigurationIsValid()) {
+      res.status(503).json({ error: 'Autenticação não configurada no serviço.' });
+      return;
+    }
+
+    const now = Date.now();
+    pruneAuthState(now);
+    const clientIp = req.ip || 'unknown';
+    const attempts = loginAttempts.get(clientIp);
+    if (attempts && attempts.count >= LOGIN_MAX_ATTEMPTS && attempts.resetAt > now) {
+      res.setHeader('Retry-After', String(Math.ceil((attempts.resetAt - now) / 1000)));
+      res.status(429).json({ error: 'Muitas tentativas. Tente novamente mais tarde.' });
+      return;
+    }
+
+    const submittedUsername = typeof req.body?.username === 'string' ? req.body.username : '';
+    const submittedPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const passwordMatches = await verifyPassword(submittedPassword, adminPasswordHash);
+    if (!safeEqual(submittedUsername, adminUsername) || !passwordMatches) {
+      const current = attempts && attempts.resetAt > now ? attempts : { count: 0, resetAt: now + LOGIN_WINDOW_MS };
+      current.count += 1;
+      loginAttempts.set(clientIp, current);
+      res.status(401).json({ error: 'Utilizador ou palavra-passe inválidos.' });
+      return;
+    }
+
+    loginAttempts.delete(clientIp);
+    const sessionId = randomBytes(32).toString('base64url');
+    const csrfToken = createCsrfToken(sessionId);
+    sessions.set(sessionId, { expiresAt: now + AUTH_SESSION_TTL_MS, csrfToken });
+    setSessionCookie(res, req, sessionId, Math.floor(AUTH_SESSION_TTL_MS / 1000));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ authenticated: true, username: adminUsername, csrfToken });
+  });
+
+  app.use('/api', (req, res, next) => {
+    const pathname = req.originalUrl.split('?')[0];
+    if (
+      pathname === '/api/health' ||
+      pathname === '/api/waf/rules.json' ||
+      pathname === '/api/auth/login' ||
+      pathname === '/api/auth/session'
+    ) {
+      next();
+      return;
+    }
+
+    if (!authConfigurationIsValid()) {
+      res.status(503).json({ error: 'Autenticação não configurada no serviço.' });
+      return;
+    }
+
+    const sessionId = sessionIdFromRequest(req);
+    const session = sessionId ? sessions.get(sessionId) : undefined;
+    if (!session || session.expiresAt <= Date.now()) {
+      if (sessionId) sessions.delete(sessionId);
+      res.status(401).json({ error: 'Autenticação necessária.' });
+      return;
+    }
+
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      const csrfToken = req.get('x-csrf-token') ?? '';
+      if (!requestHasValidOrigin(req) || !safeEqual(csrfToken, session.csrfToken)) {
+        res.status(403).json({ error: 'Validação de origem ou CSRF inválida.' });
+        return;
+      }
+    }
+
+    if (pathname === '/api/auth/logout' && req.method === 'POST') {
+      sessions.delete(sessionId!);
+      setSessionCookie(res, req, '', 0);
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  });
+
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -475,8 +664,9 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Wafbot server listening on http://0.0.0.0:${port}`);
+  const host = process.env.HOST || '0.0.0.0';
+  app.listen(port, host, () => {
+    console.log(`Wafbot server listening on http://${host}:${port}`);
   });
 }
 

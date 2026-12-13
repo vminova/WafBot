@@ -5,6 +5,7 @@ import {
   FlaskConical,
   KeyRound,
   Lock,
+  LogOut,
   Menu,
   Moon,
   Network,
@@ -24,6 +25,8 @@ import { DeployConfigView } from './components/DeployConfigView.tsx';
 import { NetworkTopologyCard } from './components/NetworkTopologyCard.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { SimulatorView } from './components/SimulatorView.tsx';
+import { LoginView } from './components/LoginView.tsx';
+import { apiFetch, clearCsrfToken, setCsrfToken } from './lib/apiClient.ts';
 import type { DynamicPatchRule, WafConfig, WafTelemetryState } from './types/waf.ts';
 
 type NavTab =
@@ -72,6 +75,10 @@ export default function App() {
   const [state, setState] = useState<WafTelemetryState | null>(null);
   const [cveState, setCveState] = useState<CveMonitorSnapshot | null>(null);
   const [analyzingCveId, setAnalyzingCveId] = useState<string | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [authConfigured, setAuthConfigured] = useState(true);
+  const [authUsername, setAuthUsername] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -90,7 +97,7 @@ export default function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const [wafRes, cveRes] = await Promise.all([fetch('/api/waf/state'), fetch('/api/cve/state')]);
+      const [wafRes, cveRes] = await Promise.all([apiFetch('/api/waf/state'), apiFetch('/api/cve/state')]);
       if (!wafRes.ok) throw new Error(`HTTP ${wafRes.status}`);
       const data = (await wafRes.json()) as WafTelemetryState;
       setState(data);
@@ -106,17 +113,60 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void fetch('/api/auth/session', { credentials: 'same-origin' })
+      .then(async (response) => {
+        const data = (await response.json()) as {
+          configured?: boolean;
+          authenticated?: boolean;
+          username?: string;
+          csrfToken?: string;
+        };
+        if (!active) return;
+        setAuthConfigured(response.ok && data.configured !== false);
+        if (response.ok && data.authenticated && data.csrfToken) {
+          setAuthenticated(true);
+          setAuthUsername(data.username ?? '');
+          setCsrfToken(data.csrfToken);
+        }
+      })
+      .catch(() => {
+        if (active) setAuthConfigured(false);
+      })
+      .finally(() => {
+        if (active) setAuthReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated) return;
     void fetchState();
     const timer = setInterval(() => {
       void fetchState();
     }, 5000);
     return () => clearInterval(timer);
-  }, [fetchState]);
+  }, [fetchState, authenticated]);
+
+  useEffect(() => {
+    const handleSessionExpired = () => {
+      clearCsrfToken();
+      setAuthenticated(false);
+      setAuthUsername('');
+      setState(null);
+      setCveState(null);
+      setError('A sessão expirou. Inicie sessão novamente.');
+    };
+    window.addEventListener('wafbot:session-expired', handleSessionExpired);
+    return () => window.removeEventListener('wafbot:session-expired', handleSessionExpired);
+  }, []);
 
   const runAction = async (url: string, body?: unknown) => {
     setBusy(true);
     try {
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -133,6 +183,21 @@ export default function App() {
       setError(err instanceof Error ? err.message : 'Erro na operação');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      clearCsrfToken();
+    } finally {
+      clearCsrfToken();
+      setAuthenticated(false);
+      setAuthUsername('');
+      setState(null);
+      setCveState(null);
+      setError(null);
     }
   };
 
@@ -169,7 +234,7 @@ export default function App() {
   const handleSyncCveFeeds = async () => {
     setBusy(true);
     try {
-      const res = await fetch('/api/cve/sync', { method: 'POST' });
+      const res = await apiFetch('/api/cve/sync', { method: 'POST' });
       const data = (await res.json()) as {
         cveState?: CveMonitorSnapshot;
         state?: WafTelemetryState;
@@ -192,7 +257,7 @@ export default function App() {
   }) => {
     setBusy(true);
     try {
-      const res = await fetch('/api/cve/config', {
+      const res = await apiFetch('/api/cve/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(cfg),
@@ -211,7 +276,7 @@ export default function App() {
     setBusy(true);
     setAnalyzingCveId(cveId);
     try {
-      const res = await fetch('/api/cve/analyze', {
+      const res = await apiFetch('/api/cve/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cveId }),
@@ -236,7 +301,7 @@ export default function App() {
   const handleApplyDynamicRule = async (rule: DynamicPatchRule) => {
     setBusy(true);
     try {
-      const res = await fetch('/api/waf/rules/apply', {
+      const res = await apiFetch('/api/waf/rules/apply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rule }),
@@ -260,7 +325,7 @@ export default function App() {
   const handleToggleDynamicRule = async (ruleId: string, enabled: boolean) => {
     setBusy(true);
     try {
-      const res = await fetch('/api/waf/rules/toggle', {
+      const res = await apiFetch('/api/waf/rules/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ruleId, enabled }),
@@ -337,6 +402,23 @@ export default function App() {
       ))}
     </nav>
   );
+
+  if (!authReady) {
+    return <div className="min-h-screen bg-slate-50 dark:bg-slate-950" />;
+  }
+
+  if (!authenticated) {
+    return (
+      <LoginView
+        configured={authConfigured}
+        onAuthenticated={(username) => {
+          setAuthUsername(username);
+          setAuthenticated(true);
+          setError(null);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 lg:flex">
@@ -473,6 +555,15 @@ export default function App() {
             >
               <Play className="h-3.5 w-3.5" />
               Testar Ataques
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title={`Terminar sessão de ${authUsername}`}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sair
             </button>
           </div>
         </header>

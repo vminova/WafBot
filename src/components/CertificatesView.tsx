@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiFetch } from '../lib/apiClient.ts';
 import {
   Check,
   CheckCircle2,
@@ -67,7 +68,7 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
 
   const fetchInventory = useCallback(async () => {
     try {
-      const res = await fetch('/api/certs');
+      const res = await apiFetch('/api/certs');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as CertInventoryResponse;
       setInventory(data);
@@ -113,7 +114,7 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
         }))
       );
 
-      const res = await fetch('/api/certs/upload', {
+      const res = await apiFetch('/api/certs/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -146,7 +147,7 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
 
   const handleDeleteDomain = async (sniKey: string) => {
     try {
-      const res = await fetch('/api/certs/delete', {
+      const res = await apiFetch('/api/certs/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sniKey }),

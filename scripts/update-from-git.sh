@@ -43,6 +43,8 @@ Type=simple
 WorkingDirectory=$REPO_DIR
 Environment=NODE_ENV=production
 Environment=PORT=3000
+Environment=HOST=127.0.0.1
+EnvironmentFile=-/etc/wafbot-ui.env
 ExecStart=$REPO_DIR/node_modules/.bin/tsx $REPO_DIR/server.ts
 Restart=always
 RestartSec=3
