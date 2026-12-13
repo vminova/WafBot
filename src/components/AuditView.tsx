@@ -59,7 +59,7 @@ export function AuditView() {
             Auditoria Técnica ao Guia Original (AI-WAF-IIS)
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Análise detalhada ao código do ficheiro anexo com comparação lado a lado das correções implementadas no Wafbot v2.
+            Análise detalhada ao código do ficheiro anexo com comparação lado a lado das correções implementadas no WafBot by vminova.
           </p>
         </div>
 

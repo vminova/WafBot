@@ -63,13 +63,13 @@ export function OverviewView({
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
           <div className="max-w-2xl space-y-2">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Arquitetura Wafbot v2 · OpenResty + River ML + pfSense {config.pfsenseApiVersion.toUpperCase()}
+              WafBot by vminova · OpenResty + River ML + pfSense {config.pfsenseApiVersion.toUpperCase()}
             </p>
             <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 text-balance">
               Proteção adaptativa para Windows IIS com bloqueio de perímetro automatizado
             </h1>
             <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-              Baseado no guia original AI-WAF-IIS, o Wafbot corrige a dupla contagem de métricas no Redis,
+              Desenvolvido para infraestrutura dual-IIS, o WafBot by vminova corrige a dupla contagem no Redis,
               protege redes privadas contra auto-banimento e adiciona pool keepalive no OpenResty e expiração TTL na firewall.
             </p>
           </div>

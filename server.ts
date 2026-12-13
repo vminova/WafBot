@@ -9,6 +9,12 @@ import {
   fetchLiveCveFeeds,
   lookupSingleCve,
 } from './src/lib/cveService.ts';
+import {
+  deleteCertificate,
+  importPfxBatch,
+  listCertificates,
+  type PfxUploadItem,
+} from './src/lib/certManager.ts';
 import type { CveAdvisoryItem, DynamicPatchRule, WafConfig } from './src/types/waf.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -135,7 +141,7 @@ setInterval(() => {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'wafbot-engine' });
@@ -406,6 +412,48 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Falha na análise CVE com Gemini.',
+      });
+    }
+  });
+
+  app.get('/api/certs', (_req, res) => {
+    try {
+      res.json(listCertificates());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao listar certificados.',
+      });
+    }
+  });
+
+  app.post('/api/certs/upload', (req, res) => {
+    const rawFiles = Array.isArray(req.body?.files) ? (req.body.files as PfxUploadItem[]) : [];
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (rawFiles.length === 0) {
+      res.status(400).json({ error: 'Selecione pelo menos um ficheiro .pfx para importar.' });
+      return;
+    }
+    try {
+      const result = importPfxBatch(rawFiles, password);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao processar ficheiros .pfx.',
+      });
+    }
+  });
+
+  app.post('/api/certs/delete', (req, res) => {
+    const sniKey = typeof req.body?.sniKey === 'string' ? req.body.sniKey.trim() : '';
+    if (!sniKey) {
+      res.status(400).json({ error: 'Domínio SNI em falta.' });
+      return;
+    }
+    try {
+      res.json(deleteCertificate(sniKey));
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao remover certificado.',
       });
     }
   });

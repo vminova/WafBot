@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
-  BookOpen,
   FileCode2,
   FlaskConical,
+  KeyRound,
   Lock,
   Menu,
   Moon,
@@ -18,9 +18,9 @@ import {
 } from 'lucide-react';
 import { AccessControlView } from './components/AccessControlView.tsx';
 import { AuditView } from './components/AuditView.tsx';
+import { CertificatesView } from './components/CertificatesView.tsx';
 import { CveRadarView, type CveMonitorSnapshot } from './components/CveRadarView.tsx';
 import { DeployConfigView } from './components/DeployConfigView.tsx';
-import { InstallManualView } from './components/InstallManualView.tsx';
 import { NetworkTopologyCard } from './components/NetworkTopologyCard.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { SimulatorView } from './components/SimulatorView.tsx';
@@ -32,7 +32,7 @@ type NavTab =
   | 'cve'
   | 'simulator'
   | 'topology'
-  | 'manual'
+  | 'certs'
   | 'deploy'
   | 'audit';
 
@@ -60,7 +60,7 @@ const NAV_GROUPS: NavGroup[] = [
     section: 'Infraestrutura & Deploy',
     items: [
       { id: 'topology', label: 'Topologia NAT & Drop-in', icon: Network },
-      { id: 'manual', label: 'Manual de Instalação', icon: BookOpen },
+      { id: 'certs', label: 'Certificados SSL (.pfx)', icon: KeyRound },
       { id: 'deploy', label: 'Pacote Deploy v2', icon: FileCode2 },
       { id: 'audit', label: 'Auditoria do Guia', icon: ShieldAlert },
     ],
@@ -99,7 +99,7 @@ export default function App() {
       }
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Falha ao ligar ao motor Wafbot');
+      setError(err instanceof Error ? err.message : 'Falha ao ligar ao motor WafBot by vminova');
     } finally {
       setLoading(false);
     }
@@ -343,11 +343,16 @@ export default function App() {
       {/* Sidebar Desktop */}
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:flex">
         <div className="flex h-16 items-center justify-between border-b border-slate-200 px-6 dark:border-slate-800">
-          <div className="flex items-center gap-2.5">
-            <Shield className="h-5 w-5 text-slate-900 dark:text-sky-400" />
-            <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
-              Wafbot
-            </span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Shield className="h-5 w-5 shrink-0 text-slate-900 dark:text-sky-400" />
+            <div className="leading-tight min-w-0">
+              <div className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+                WafBot
+              </div>
+              <div className="text-[10px] font-medium tracking-wide text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                by vminova
+              </div>
+            </div>
           </div>
           <span
             title="Interface apenas para rede interna / VPN"
@@ -364,7 +369,7 @@ export default function App() {
           {state && (
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
               <div className="font-medium text-slate-800 dark:text-slate-200">
-                2 VIPs :{state.config.natPort1} · SNI TLS
+                WafBot by vminova · :{state.config.natPort1} SNI
               </div>
               <div className="mt-0.5 font-mono truncate">
                 {state.config.wafVip1} / {state.config.wafVip2}
@@ -391,9 +396,14 @@ export default function App() {
           />
           <div className="relative z-10 flex w-72 flex-col bg-white dark:bg-slate-900">
             <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <Shield className="h-5 w-5 text-slate-900 dark:text-sky-400" />
-                <span className="font-display text-lg font-bold">Wafbot</span>
+              <div className="flex items-center gap-2.5">
+                <Shield className="h-5 w-5 shrink-0 text-slate-900 dark:text-sky-400" />
+                <div className="leading-tight">
+                  <div className="font-display text-base font-bold">WafBot</div>
+                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    by vminova
+                  </div>
+                </div>
               </div>
               <button
                 type="button"
@@ -470,7 +480,7 @@ export default function App() {
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-8">
           {error && (
             <div className="mb-6 rounded-xl border border-red-200 bg-red-50 px-5 py-3 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
-              Erro de comunicação com o motor Wafbot: {error}
+              Erro de comunicação com o motor WafBot by vminova: {error}
             </div>
           )}
 
@@ -537,9 +547,7 @@ export default function App() {
                   onNavigateDeploy={() => setActiveTab('deploy')}
                 />
               )}
-              {activeTab === 'manual' && (
-                <InstallManualView config={state.config} onNavigate={setActiveTab} />
-              )}
+              {activeTab === 'certs' && <CertificatesView />}
               {activeTab === 'deploy' && (
                 <DeployConfigView state={state} onUpdateConfig={handleUpdateConfig} />
               )}

@@ -192,7 +192,7 @@ async def lifespan(_app: FastAPI):
     snmp_engine.close_dispatcher()
 
 
-app = FastAPI(title="Wafbot AI-WAF IIS v2", lifespan=lifespan)
+app = FastAPI(title="WafBot by vminova — AI-WAF IIS v2", lifespan=lifespan)
 
 
 class RequestData(BaseModel):
@@ -750,7 +750,7 @@ ${backend2SslDirectives}            proxy_http_version 1.1;
 events { worker_connections 4096; }
 
 http {
-    lua_package_path '/opt/ai-waf-iis/nginx/?.lua;;';
+    lua_package_path '/opt/wafbot/nginx/?.lua;;';
     client_max_body_size ${config.nginxMaxBodyMb}m;
     server_tokens off;
 
@@ -834,7 +834,7 @@ ${backend1SslDirectives}            proxy_http_version 1.1;
     }
 ${secondListenerBlock}
 
-    # INTERFACE WEB WAFBOT (APENAS REDE INTERNA / VPN — NUNCA CRIAR NAT PARA :3000 OU :3443!)
+    # INTERFACE WEB WAFBOT BY VMINOVA (APENAS REDE INTERNA / VPN — NUNCA CRIAR NAT PARA :3000 OU :3443!)
     server {
         listen ${config.wafLxcIp}:3443 ssl;
         server_name _;
@@ -877,7 +877,7 @@ IIS_2_IP=${config.iis2Ip}
 IIS_2_PORT=${config.iis2Port}
 IIS_2_PROTOCOL=${config.iis2Protocol}
 
-# Geral & Motor IA Wafbot v2
+# Geral & Motor IA WafBot by vminova v2
 DOMAIN=${config.domain}
 EMAIL=${config.email}
 BLOCK_THRESHOLD=${config.blockThreshold}
@@ -911,7 +911,7 @@ PFSENSE_VERIFY_TLS=${config.pfsenseVerifyTls ? 'true' : 'false'}
 
   const setupSh = `#!/bin/bash
 set -euo pipefail
-DIR="/opt/ai-waf-iis"
+DIR="/opt/wafbot"
 cd "$DIR"
 
 if [ -d ".git" ]; then
@@ -958,7 +958,7 @@ echo "==> A atualizar dependências Python..."
 
 cat <<EOF > /etc/systemd/system/ai-waf.service
 [Unit]
-Description=Wafbot AI-WAF IIS Engine v2
+Description=WafBot by vminova — AI-WAF IIS Engine v2
 After=network.target redis-server.service
 
 [Service]
@@ -998,7 +998,7 @@ systemctl enable --now ai-waf openresty
 systemctl restart ai-waf
 systemctl reload openresty
 
-echo "==> Wafbot v2 pronto para Drop-in NAT Cutover (Shadow Mode: $SHADOW_MODE)"
+echo "==> WafBot by vminova pronto para Drop-in NAT Cutover (Shadow Mode: $SHADOW_MODE)"
 echo "    NAT 1 ($WAN_IP_1:$NAT_PORT_1) -> $WAF_VIP_1:$NAT_PORT_1 -> $IIS_1_PROTOCOL://$IIS_IP:$IIS_1_PORT"
 echo "    NAT 2 ($WAN_IP_2:$NAT_PORT_2) -> $WAF_VIP_2:$NAT_PORT_2 -> $IIS_2_PROTOCOL://$IIS_2_IP:$IIS_2_PORT"
 echo "    UI Interna (apenas $ADMIN_LAN_CIDR): https://$WAF_LXC_IP:3443"
@@ -1099,7 +1099,7 @@ httpx==0.28.1
 
   const unbanSh = `#!/bin/bash
 set -euo pipefail
-DIR="/opt/ai-waf-iis"
+DIR="/opt/wafbot"
 set -a; source "$DIR/.env"; set +a
 
 if [ "\${1:-}" = "--list" ] || [ -z "\${1:-}" ]; then
@@ -1123,13 +1123,59 @@ curl -sS -X POST http://127.0.0.1:8000/unban \\
 echo ""
 `;
 
-  const manualMd = `# Manual de Instalação Wafbot v2 (Drop-in-Place · 2 IIS :443)
+  const updateFromGitSh = `#!/bin/bash
+set -euo pipefail
+
+REPO_DIR="\${WAFBOT_REPO_DIR:-/opt/wafbot-ui}"
+WAF_DIR="\${WAFBOT_WAF_DIR:-/opt/wafbot}"
+GIT_URL="\${WAFBOT_GIT_URL:-https://github.com/vminova/WafBot.git}"
+BRANCH="\${WAFBOT_BRANCH:-main}"
+
+echo "==> [WafBot by vminova] A atualizar a partir de $GIT_URL ($BRANCH)..."
+
+if ! command -v git &> /dev/null || ! command -v curl &> /dev/null; then
+    apt-get update && apt-get install -y curl ca-certificates git
+fi
+
+if ! command -v node &> /dev/null || [ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 20 ]; then
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    apt-get install -y nodejs
+fi
+
+if [ ! -d "$REPO_DIR/.git" ]; then
+    mkdir -p "$(dirname "$REPO_DIR")"
+    git clone -b "$BRANCH" "$GIT_URL" "$REPO_DIR"
+else
+    git -C "$REPO_DIR" fetch origin "$BRANCH"
+    git -C "$REPO_DIR" pull --ff-only origin "$BRANCH"
+fi
+
+cd "$REPO_DIR"
+npm install --no-audit --no-fund
+npm run build
+
+echo "==> A atualizar ficheiros em $WAF_DIR (sem alterar o .env)..."
+./node_modules/.bin/tsx scripts/export-bundle.ts "$WAF_DIR"
+
+if [ -f "$WAF_DIR/.env" ]; then
+    cd "$WAF_DIR"
+    ./setup.sh
+fi
+
+if systemctl list-unit-files | grep -q '^wafbot-ui.service'; then
+    systemctl restart wafbot-ui
+fi
+
+echo "==> WafBot by vminova atualizado com sucesso!"
+`;
+
+  const manualMd = `# Manual de Instalação · WafBot by vminova (Drop-in-Place · 2 IIS :443)
 
 ## Topologia de Referência
 - **Firewall / Gateway pfSense:** ${config.pfsenseUrl}
 - **IIS Servidor 1 (~10 DNS):** ${config.iis1Protocol}://${config.iisIp}:${config.iis1Port}
 - **IIS Servidor 2 (~10 DNS):** ${config.iis2Protocol}://${config.iis2Ip}:${config.iis2Port}
-- **LXC Wafbot (Proxmox):**
+- **LXC WafBot by vminova (Proxmox):**
   - IP Principal (Gestão UI :3443 / API pfSense): ${config.wafLxcIp}/24
   - VIP 1 (Destino NAT 1 - ${config.wanIp1}:${config.natPort1}): ${config.wafVip1}/24
   - VIP 2 (Destino NAT 2 - ${config.wanIp2}:${config.natPort2}): ${config.wafVip2}/24
@@ -1137,57 +1183,52 @@ echo ""
 
 ---
 
-## Passo 1 · Criar LXC no Proxmox & Configurar os 3 IPs
-1. Criar container LXC **Ubuntu 24.04 LTS** (2 vCPU, 2 GB RAM, 16 GB disco, Bridge ligada à VLAN 10.0.100.x).
-2. Configurar os 3 IPs na interface \`eth0\` (ex: \`/etc/netplan/50-cloud-init.yaml\`):
-\`\`\`yaml
-network:
-  version: 2
-  ethernets:
-    eth0:
-      addresses:
-        - ${config.wafLxcIp}/24
-        - ${config.wafVip1}/24
-        - ${config.wafVip2}/24
-      routes:
-        - to: default
-          via: 10.0.100.254
-      nameservers:
-        addresses: [10.0.100.254, 1.1.1.1]
+## Passo 1 · Criar LXC no Proxmox & Adicionar os 2 VIPs (systemd-networkd)
+1. Criar container LXC **Ubuntu 24.04 LTS** (2 vCPU, 2 GB RAM, 16 GB disco, IP \`${config.wafLxcIp}/24\`, Gateway \`10.0.100.254\`).
+2. Dentro da LXC, adicionar os 2 VIPs sem conflito com a configuração do Proxmox:
+\`\`\`bash
+NETFILE=$(basename "$(ls /etc/systemd/network/*.network | head -n1)")
+mkdir -p "/etc/systemd/network/\${NETFILE}.d"
+cat << 'EOF' > "/etc/systemd/network/\${NETFILE}.d/vips.conf"
+[Address]
+Address=${config.wafVip1}/24
+
+[Address]
+Address=${config.wafVip2}/24
+EOF
+systemctl restart systemd-networkd
+ip -4 a show eth0
 \`\`\`
-3. Aplicar rede: \`netplan apply\` e confirmar com \`ip -4 addr show eth0\`.
 
 ---
 
-## Passo 2 · Publicar no Git & Instalar na LXC via Git
+## Passo 2 · Instalar & Atualizar Direto do Git (github.com/vminova/WafBot)
 
-### 2A. Criar o repositório Git (com o \`wafbot-pack.sh\` descarregado)
+### 2A. Primeira instalação na LXC
 \`\`\`bash
-mkdir -p ai-waf-iis && cd ai-waf-iis
-bash ~/Downloads/wafbot-pack.sh
-git init -b main
-git add .
-git commit -m "Wafbot v2: configuracao inicial (2 IIS :443)"
-git remote add origin https://SEU-GIT/ai-waf-iis.git
-git push -u origin main
-\`\`\`
-
-### 2B. Na LXC Proxmox: ir buscar tudo ao Git e instalar
-\`\`\`bash
-apt-get update && apt-get install -y git
-git clone https://SEU-GIT/ai-waf-iis.git /opt/ai-waf-iis
-cd /opt/ai-waf-iis
-chmod +x setup.sh import_iis_certs.sh unban.sh
-./setup.sh            # instala OpenResty, Redis, Python e cria o .env
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+apt-get install -y nodejs git
+git clone https://github.com/vminova/WafBot.git /opt/wafbot-ui
+cd /opt/wafbot-ui
+npm install && npm run build
+./node_modules/.bin/tsx scripts/export-bundle.ts /opt/wafbot
+cd /opt/wafbot
+./setup.sh            # instala OpenResty, Redis, Python e gera .env inicial
 nano .env             # preencher PFSENSE_TOKEN e PFSENSE_VERIFY_TLS=false
 ./setup.sh            # aplica configuracao e arranca ai-waf + openresty
 \`\`\`
 
-### 2C. (Opcional) Auto-Deploy contínuo a partir do Git (Cron 2 em 2 min)
+### 2B. Atualizações futuras a partir do Git (1 comando)
 \`\`\`bash
-(crontab -l 2>/dev/null; echo '*/2 * * * * cd /opt/ai-waf-iis && git fetch origin main && [ "$(git rev-parse HEAD)" != "$(git rev-parse @{u})" ] && ./setup.sh >> /var/log/ai-waf-deploy.log 2>&1') | crontab -
+/opt/wafbot/update-from-git.sh
 \`\`\`
-Em \`.env\`, preencher:
+*(Preserva sempre o \`.env\` e os certificados importados em \`/etc/ai-waf/certs/\`.)*
+
+### 2C. (Opcional) Auto-update por Cron (ex: diário às 04:00)
+\`\`\`bash
+(crontab -l 2>/dev/null; echo '0 4 * * * /opt/wafbot/update-from-git.sh >> /var/log/wafbot-update.log 2>&1') | crontab -
+\`\`\`
+Em \`.env\`, confirmar:
 - \`PFSENSE_TOKEN\` (chave da REST API da pfSense)
 - \`PFSENSE_VERIFY_TLS=false\` (se a interface web da pfSense usar certificado auto-assinado)
 - Manter \`SHADOW_MODE=true\` inicialmente para arranque sem bloqueios acidentais.
@@ -1210,7 +1251,7 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
 \`\`\`
 Copiar os \`.pfx\` de ambos os IIS para \`/tmp/pfx/\` na LXC (via \`scp\`) e executar:
 \`\`\`bash
-cd /opt/ai-waf-iis
+cd /opt/wafbot
 ./import_iis_certs.sh /tmp/pfx/
 rm -rf /tmp/pfx
 \`\`\`
@@ -1244,7 +1285,7 @@ journalctl -u ai-waf -f
 \`\`\`
 2. Quando os sites estiverem a responder normal e o modelo atingir warm-up (\`${config.minWarmupSamples}\` amostras):
 \`\`\`bash
-sed -i 's/^SHADOW_MODE=true/SHADOW_MODE=false/' /opt/ai-waf-iis/.env
+sed -i 's/^SHADOW_MODE=true/SHADOW_MODE=false/' /opt/wafbot/.env
 systemctl restart ai-waf
 \`\`\`
 3. Nos 2 IIS (Windows Firewall), restringir a porta \`${config.iis1Port}\`/\`${config.iis2Port}\` para aceitar ligações **apenas** de \`${config.wafLxcIp}\` (impede bypass direto).
@@ -1305,6 +1346,12 @@ __pycache__/
       content: setupSh,
     },
     {
+      path: 'update-from-git.sh',
+      language: 'bash',
+      summary: 'Atualiza a LXC direto de github.com/vminova/WafBot (git pull, build UI, exportação sem tocar no .env e reload).',
+      content: updateFromGitSh,
+    },
+    {
       path: 'app/main.py',
       language: 'python',
       summary: 'Motor FastAPI + River com snapshot sem dupla contagem, guarda cold-start, lock pfSense v1/v2, TTL e /unban.',
@@ -1359,7 +1406,7 @@ export function generatePackInstallerScript(files: GeneratedFile[]): string {
     '#!/bin/bash',
     'set -euo pipefail',
     '',
-    'echo "==> A extrair pacote Wafbot v2 no diretório atual: $(pwd)"',
+    'echo "==> A extrair pacote WafBot by vminova no diretório atual: $(pwd)"',
   ];
 
   if (dirs.length > 0) {
@@ -1379,12 +1426,10 @@ export function generatePackInstallerScript(files: GeneratedFile[]): string {
     lines.push('');
   });
 
-  lines.push('chmod +x setup.sh import_iis_certs.sh unban.sh');
-  lines.push(`echo "==> Ficheiros extraídos com sucesso (${files.length} ficheiros)."`);
-  lines.push('echo "    Para publicar no Git:"');
-  lines.push('echo "      git init -b main && git add . && git commit -m \\"Wafbot v2\\""');
-  lines.push('echo "      git remote add origin <URL_DO_TEU_GIT> && git push -u origin main"');
-  lines.push('echo "    Ou para instalar direto nesta LXC: ./setup.sh"');
+  lines.push('chmod +x setup.sh import_iis_certs.sh unban.sh update-from-git.sh');
+  lines.push(`echo "==> Ficheiros WafBot by vminova extraídos com sucesso (${files.length} ficheiros)."`);
+  lines.push('echo "    Instalar na LXC: ./setup.sh"');
+  lines.push('echo "    Atualizar do Git: ./update-from-git.sh"');
   lines.push('');
 
   return lines.join('\n');
