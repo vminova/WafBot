@@ -43,10 +43,10 @@ function askHidden(question) {
     });
 }
 
-const password = await askHidden('Palavra-passe (mínimo 16 caracteres): ');
+const password = await askHidden('Palavra-passe (mínimo 9 caracteres): ');
 const confirmation = await askHidden('Confirme a palavra-passe: ');
-if (password.length < 16 || password.length > 1024) {
-  throw new Error('A palavra-passe deve ter entre 16 e 1024 caracteres.');
+if (password.length < 9 || password.length > 1024) {
+  throw new Error('A palavra-passe deve ter entre 9 e 1024 caracteres.');
 }
 if (password !== confirmation) {
   throw new Error('As palavras-passe não coincidem.');
