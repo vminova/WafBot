@@ -1,0 +1,539 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  FileCode2,
+  FlaskConical,
+  Lock,
+  Menu,
+  Moon,
+  Network,
+  Play,
+  Radar,
+  Shield,
+  ShieldAlert,
+  Sun,
+  Unlock,
+  X,
+} from 'lucide-react';
+import { AccessControlView } from './components/AccessControlView.tsx';
+import { AuditView } from './components/AuditView.tsx';
+import { CveRadarView, type CveMonitorSnapshot } from './components/CveRadarView.tsx';
+import { DeployConfigView } from './components/DeployConfigView.tsx';
+import { NetworkTopologyCard } from './components/NetworkTopologyCard.tsx';
+import { OverviewView } from './components/OverviewView.tsx';
+import { SimulatorView } from './components/SimulatorView.tsx';
+import type { DynamicPatchRule, WafConfig, WafTelemetryState } from './types/waf.ts';
+
+type NavTab = 'overview' | 'access' | 'cve' | 'simulator' | 'topology' | 'deploy' | 'audit';
+
+interface NavGroup {
+  section: string;
+  items: Array<{ id: NavTab; label: string; icon: typeof Activity }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    section: 'Operação',
+    items: [
+      { id: 'overview', label: 'Visão Geral', icon: Activity },
+      { id: 'access', label: 'Desbloqueios & Allowlist', icon: Unlock },
+    ],
+  },
+  {
+    section: 'Proteção & Testes',
+    items: [
+      { id: 'cve', label: 'Radar CVE & Auto-Patch', icon: Radar },
+      { id: 'simulator', label: 'Laboratório de Ataques', icon: FlaskConical },
+    ],
+  },
+  {
+    section: 'Infraestrutura & Deploy',
+    items: [
+      { id: 'topology', label: 'Topologia NAT & Drop-in', icon: Network },
+      { id: 'deploy', label: 'Pacote Deploy v2', icon: FileCode2 },
+      { id: 'audit', label: 'Auditoria do Guia', icon: ShieldAlert },
+    ],
+  },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [state, setState] = useState<WafTelemetryState | null>(null);
+  const [cveState, setCveState] = useState<CveMonitorSnapshot | null>(null);
+  const [analyzingCveId, setAnalyzingCveId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('wafbot_theme') === 'dark';
+    }
+    return false;
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem('wafbot_theme', darkMode ? 'dark' : 'light');
+  }, [darkMode]);
+
+  const fetchState = useCallback(async () => {
+    try {
+      const [wafRes, cveRes] = await Promise.all([fetch('/api/waf/state'), fetch('/api/cve/state')]);
+      if (!wafRes.ok) throw new Error(`HTTP ${wafRes.status}`);
+      const data = (await wafRes.json()) as WafTelemetryState;
+      setState(data);
+      if (cveRes.ok) {
+        setCveState((await cveRes.json()) as CveMonitorSnapshot);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao ligar ao motor Wafbot');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchState();
+    const timer = setInterval(() => {
+      void fetchState();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [fetchState]);
+
+  const runAction = async (url: string, body?: unknown) => {
+    setBusy(true);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { state?: WafTelemetryState };
+      if (data.state) {
+        setState(data.state);
+      } else {
+        await fetchState();
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro na operação');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInspectRequest = async (payload: {
+    ip: string;
+    method: string;
+    url: string;
+    body: string;
+    headers?: Record<string, string>;
+  }) => {
+    await runAction('/api/waf/analyze', payload);
+  };
+
+  const handleRunSuite = async () => {
+    await runAction('/api/waf/simulate-suite', { attackerIp: '45.142.120.88' });
+  };
+
+  const handleRunWarmup = async () => {
+    await runAction('/api/waf/warmup-burst');
+  };
+
+  const handleReset = async () => {
+    await runAction('/api/waf/reset');
+  };
+
+  const handleUpdateConfig = async (partial: Partial<WafConfig>) => {
+    await runAction('/api/waf/config', partial);
+  };
+
+  const handleUnbanIp = async (ip: string, allowlist = false) => {
+    await runAction('/api/waf/unban', { ip, allowlist });
+  };
+
+  const handleSyncCveFeeds = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/cve/sync', { method: 'POST' });
+      const data = (await res.json()) as {
+        cveState?: CveMonitorSnapshot;
+        state?: WafTelemetryState;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.cveState) setCveState(data.cveState);
+      if (data.state) setState(data.state);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao sincronizar feeds CVE');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateMonitorConfig = async (cfg: {
+    autoMonitorEnabled?: boolean;
+    autoApplyPatches?: boolean;
+  }) => {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/cve/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(cfg),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setCveState((await res.json()) as CveMonitorSnapshot);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar monitorização CVE');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAnalyzeCve = async (cveId: string) => {
+    setBusy(true);
+    setAnalyzingCveId(cveId);
+    try {
+      const res = await fetch('/api/cve/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cveId }),
+      });
+      const data = (await res.json()) as {
+        cveState?: CveMonitorSnapshot;
+        state?: WafTelemetryState;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.cveState) setCveState(data.cveState);
+      if (data.state) setState(data.state);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha na análise CVE');
+    } finally {
+      setBusy(false);
+      setAnalyzingCveId(null);
+    }
+  };
+
+  const handleApplyDynamicRule = async (rule: DynamicPatchRule) => {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/waf/rules/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rule }),
+      });
+      const data = (await res.json()) as {
+        state?: WafTelemetryState;
+        cveState?: CveMonitorSnapshot;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.state) setState(data.state);
+      if (data.cveState) setCveState(data.cveState);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao aplicar virtual patch');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleDynamicRule = async (ruleId: string, enabled: boolean) => {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/waf/rules/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ruleId, enabled }),
+      });
+      const data = (await res.json()) as {
+        state?: WafTelemetryState;
+        cveState?: CveMonitorSnapshot;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.state) setState(data.state);
+      if (data.cveState) setCveState(data.cveState);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao alternar regra');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeNavMeta = (() => {
+    for (const group of NAV_GROUPS) {
+      const found = group.items.find((item) => item.id === activeTab);
+      if (found) return { section: group.section, label: found.label };
+    }
+    return { section: 'Operação', label: 'Visão Geral' };
+  })();
+
+  const renderSidebarNav = (onSelect?: () => void) => (
+    <nav className="flex-1 space-y-6 overflow-y-auto p-4">
+      {NAV_GROUPS.map((group) => (
+        <div key={group.section}>
+          <div className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            {group.section}
+          </div>
+          <div className="mt-2 space-y-1">
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              const banBadge =
+                item.id === 'access' && state && state.bans.length > 0 ? state.bans.length : null;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    onSelect?.();
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-slate-900 text-white dark:bg-sky-600 dark:text-white'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {banBadge !== null && (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums ${
+                        active ? 'text-white/90' : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {banBadge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </nav>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 lg:flex">
+      {/* Sidebar Desktop */}
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:flex">
+        <div className="flex h-16 items-center justify-between border-b border-slate-200 px-6 dark:border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <Shield className="h-5 w-5 text-slate-900 dark:text-sky-400" />
+            <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+              Wafbot
+            </span>
+          </div>
+          <span
+            title="Interface apenas para rede interna / VPN"
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
+          >
+            <Lock className="h-3 w-3" />
+            Interna
+          </span>
+        </div>
+
+        {renderSidebarNav()}
+
+        <div className="space-y-3 border-t border-slate-200 p-4 dark:border-slate-800">
+          {state && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+              <div className="font-medium text-slate-800 dark:text-slate-200">
+                2 VIPs :{state.config.natPort1} · SNI TLS
+              </div>
+              <div className="mt-0.5 font-mono truncate">
+                {state.config.wafVip1} / {state.config.wafVip2}
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setDarkMode((prev) => !prev)}
+            className="flex w-full items-center justify-between rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <span>{darkMode ? 'Modo Claro' : 'Modo Escuro'}</span>
+            {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </aside>
+
+      {/* Drawer Mobile */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-slate-950/50"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <div className="relative z-10 flex w-72 flex-col bg-white dark:bg-slate-900">
+            <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <Shield className="h-5 w-5 text-slate-900 dark:text-sky-400" />
+                <span className="font-display text-lg font-bold">Wafbot</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Fechar menu"
+                className="p-1.5 text-slate-500"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            {renderSidebarNav(() => setMobileMenuOpen(false))}
+            <div className="border-t border-slate-200 p-4 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setDarkMode((prev) => !prev)}
+                className="flex w-full items-center justify-between rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium dark:border-slate-700"
+              >
+                <span>{darkMode ? 'Modo Claro' : 'Modo Escuro'}</span>
+                {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Área Principal */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900 sm:px-8">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Abrir navegação"
+              className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 lg:hidden"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm truncate">
+              <span className="hidden font-medium text-slate-500 dark:text-slate-400 sm:inline whitespace-nowrap">
+                {activeNavMeta.section}
+              </span>
+              <span className="hidden text-slate-400 sm:inline" aria-hidden="true">
+                /
+              </span>
+              <span className="font-semibold text-slate-900 dark:text-slate-50 truncate">
+                {activeNavMeta.label}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {state && (
+              <button
+                type="button"
+                onClick={() => handleUpdateConfig({ shadowMode: !state.config.shadowMode })}
+                disabled={busy}
+                className="hidden rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 sm:inline-flex whitespace-nowrap"
+              >
+                Modo: {state.config.shadowMode ? 'Shadow' : 'Bloqueio Ativo'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRunSuite}
+              disabled={busy || loading}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap shrink-0"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Testar Ataques
+            </button>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-8">
+          {error && (
+            <div className="mb-6 rounded-xl border border-red-200 bg-red-50 px-5 py-3 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+              Erro de comunicação com o motor Wafbot: {error}
+            </div>
+          )}
+
+          {loading || !state ? (
+            <div className="space-y-6">
+              <div className="h-44 animate-pulse rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900" />
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {[0, 1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-28 animate-pulse rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+                  />
+                ))}
+              </div>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'overview' && (
+                <OverviewView
+                  state={state}
+                  busy={busy}
+                  onRunSuite={handleRunSuite}
+                  onRunWarmup={handleRunWarmup}
+                  onToggleShadowMode={(shadowMode) => handleUpdateConfig({ shadowMode })}
+                  onUnbanIp={handleUnbanIp}
+                  onNavigate={setActiveTab}
+                />
+              )}
+              {activeTab === 'access' && (
+                <AccessControlView
+                  state={state}
+                  busy={busy}
+                  onUpdateConfig={handleUpdateConfig}
+                  onUnbanIp={handleUnbanIp}
+                />
+              )}
+              {activeTab === 'cve' && cveState && (
+                <CveRadarView
+                  cveState={cveState}
+                  wafState={state}
+                  busy={busy}
+                  analyzingId={analyzingCveId}
+                  onSyncFeeds={handleSyncCveFeeds}
+                  onUpdateMonitorConfig={handleUpdateMonitorConfig}
+                  onAnalyzeCve={handleAnalyzeCve}
+                  onApplyRule={handleApplyDynamicRule}
+                  onToggleRule={handleToggleDynamicRule}
+                  onTestAttackPayload={handleInspectRequest}
+                />
+              )}
+              {activeTab === 'simulator' && (
+                <SimulatorView
+                  state={state}
+                  busy={busy}
+                  onInspectRequest={handleInspectRequest}
+                  onRunSuite={handleRunSuite}
+                  onResetEngine={handleReset}
+                />
+              )}
+              {activeTab === 'topology' && (
+                <NetworkTopologyCard
+                  config={state.config}
+                  onUpdateConfig={handleUpdateConfig}
+                  onNavigateDeploy={() => setActiveTab('deploy')}
+                />
+              )}
+              {activeTab === 'deploy' && (
+                <DeployConfigView state={state} onUpdateConfig={handleUpdateConfig} />
+              )}
+              {activeTab === 'audit' && <AuditView />}
+            </>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Wafbot — AI-WAF IIS Security Workbench",
+  "description": "Plataforma de análise, melhoria arquitetural, simulação em tempo real e geração de deploy hardening para AI-WAF IIS com OpenResty, River ML, SNMP e pfSense API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
