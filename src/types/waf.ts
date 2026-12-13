@@ -161,6 +161,19 @@ export interface WafTelemetryState {
   bans: BannedIpEntry[];
   traps: SnmpTrapEntry[];
   dynamicRules: DynamicPatchRule[];
+  runtime?: {
+    mode: 'production' | 'simulation';
+    source: 'python-redis' | 'node-simulation';
+    observedAt: string;
+    redisConnected?: boolean;
+    resources?: {
+      cpuLoad1m: number | null;
+      cpuCores: number;
+      memoryUsedPercent: number;
+      diskUsedPercent: number;
+      observedAt: string;
+    };
+  };
 }
 
 export interface AuditFinding {

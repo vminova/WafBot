@@ -262,6 +262,11 @@ export function CveRadarView({
               </p>
             )}
           </div>
+          {aiConfig && (
+            <p className="mt-3 text-[11px] text-slate-500 dark:text-slate-400">
+              Limites por tentativas de análise (UTC): hoje {aiConfig.usage.dailyAnalyses}/{aiConfig.usage.dailyLimit ?? 'sem limite'} · mês {aiConfig.usage.monthlyAnalyses}/{aiConfig.usage.monthlyLimit ?? 'sem limite'}. Não representa tokens nem custo faturado.
+            </p>
+          )}
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400 font-mono tabular-nums">

@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { apiFetch } from '../lib/apiClient.ts';
 import { ArrowRight, Play, Terminal, Unlock } from 'lucide-react';
 import type { WafTelemetryState } from '../types/waf.ts';
 
@@ -10,6 +11,43 @@ interface OverviewViewProps {
   onToggleShadowMode: (shadowMode: boolean) => void;
   onUnbanIp: (ip: string, allowlist?: boolean) => Promise<void>;
   onNavigate: (tab: 'simulator' | 'topology') => void;
+}
+
+interface MetricsSnapshot {
+  source: 'python-redis' | 'node-simulation';
+  observedAt: string;
+  rangeDays: number;
+  bucketSeconds: number;
+  points: Array<{
+    timestamp: string;
+    total: number;
+    allowed: number;
+    shadow: number;
+    blocked: number;
+  }>;
+  domains: Array<{ domain: string; requests: number }>;
+}
+
+interface IntegrationSnapshot {
+  observedAt: string;
+  services: {
+    engine: string;
+    redis: string;
+    openresty: string;
+    pfsense: string;
+    dynamicRules: { configured: boolean; lastSuccessAt: string | null; error: string | null };
+    cveFeeds: { cisa: boolean; nvd: boolean; lastSync: string | null };
+    ai: { configuredProviders: Array<{ id: string; label: string }>; usage: { dailyAnalyses: number; dailyLimit: number | null; monthlyAnalyses: number; monthlyLimit: number | null } };
+  };
+}
+
+function integrationLabel(value: string): string {
+  const labels: Record<string, string> = {
+    ok: 'Ativo', inactive: 'Inativo', unavailable: 'Indisponível', simulation: 'Simulação',
+    not_applicable: 'Não aplicável', unknown: 'Desconhecido', missing_credentials: 'Credenciais em falta',
+    alias_missing: 'Alias não encontrado', disabled: 'Desativado',
+  };
+  return labels[value] ?? value;
 }
 
 function decisionLabel(decision: string): { text: string; className: string } {
@@ -38,23 +76,73 @@ export function OverviewView({
   const [unbanIpInput, setUnbanIpInput] = useState('');
   const [alsoAllowlist, setAlsoAllowlist] = useState(false);
   const [unbanFeedback, setUnbanFeedback] = useState<string | null>(null);
+  const [metricsDays, setMetricsDays] = useState<1 | 7 | 30>(1);
+  const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationSnapshot | null>(null);
 
   const handleQuickUnban = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = unbanIpInput.trim();
     if (!cleaned) return;
-    await onUnbanIp(cleaned, alsoAllowlist);
-    setUnbanFeedback(
-      alsoAllowlist
-        ? `IP ${cleaned} desbloqueado e adicionado à Allowlist.`
-        : `IP ${cleaned} desbloqueado e contadores limpos.`
-    );
-    setUnbanIpInput('');
+    try {
+      await onUnbanIp(cleaned, alsoAllowlist);
+      setUnbanFeedback(
+        alsoAllowlist
+          ? `IP ${cleaned} desbloqueado e adicionado à Allowlist.`
+          : `IP ${cleaned} desbloqueado e contadores limpos.`
+      );
+      setUnbanIpInput('');
+    } catch {
+      setUnbanFeedback(null);
+    }
   };
   const warmupPct = Math.min(
     Math.round((stats.samplesLearned / Math.max(config.minWarmupSamples, 1)) * 100),
     100
   );
+
+  useEffect(() => {
+    let active = true;
+    const loadIntegrations = async () => {
+      try {
+        const response = await apiFetch('/api/system/integrations');
+        const data = await response.json() as IntegrationSnapshot & { error?: string };
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (active) setIntegrations(data);
+      } catch {
+        if (active) setIntegrations(null);
+      }
+    };
+    void loadIntegrations();
+    const timer = window.setInterval(() => void loadIntegrations(), 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [state.runtime?.mode]);
+
+  useEffect(() => {
+    let active = true;
+    setMetricsError(null);
+    void apiFetch(`/api/waf/metrics?days=${metricsDays}`)
+      .then(async (response) => {
+        const data = (await response.json()) as MetricsSnapshot & { error?: string };
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (active) setMetrics(data);
+      })
+      .catch((err) => {
+        if (active) setMetricsError(err instanceof Error ? err.message : 'Métricas indisponíveis.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [metricsDays, state.runtime?.mode]);
+
+  const chartPoints = metrics?.points.filter((_, index) =>
+    index % Math.max(1, Math.ceil(metrics.points.length / 96)) === 0
+  ) ?? [];
+  const chartMax = Math.max(1, ...chartPoints.map((point) => point.total));
 
   return (
     <div className="space-y-8">
@@ -65,6 +153,23 @@ export function OverviewView({
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
               WafBot by vminova · OpenResty + River ML + pfSense {config.pfsenseApiVersion.toUpperCase()}
             </p>
+            {state.runtime && (
+              <div className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${
+                state.runtime.mode === 'production'
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                  : 'bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+              }`}>
+                {state.runtime.mode === 'production' ? 'Produção · Python / Redis' : 'Simulação local'}
+                {' · dados observados '}{new Date(state.runtime.observedAt).toLocaleTimeString('pt-PT')}
+              </div>
+            )}
+            {state.runtime?.resources && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                <span>CPU load 1m: {state.runtime.resources.cpuLoad1m ?? '—'} / {state.runtime.resources.cpuCores} cores</span>
+                <span>RAM: {state.runtime.resources.memoryUsedPercent}%</span>
+                <span>Disco: {state.runtime.resources.diskUsedPercent}%</span>
+              </div>
+            )}
             <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 text-balance">
               Proteção adaptativa para Windows IIS com bloqueio de perímetro automatizado
             </h1>
@@ -167,6 +272,29 @@ export function OverviewView({
         </div>
       </div>
 
+      {integrations && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Estado das integrações</h2>
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">Verificado {new Date(integrations.observedAt).toLocaleTimeString('pt-PT')} · atualização automática a cada minuto</p>
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-2 text-xs">
+              <span>Motor: <strong>{integrationLabel(integrations.services.engine)}</strong></span>
+              <span>Redis: <strong>{integrationLabel(integrations.services.redis)}</strong></span>
+              <span>OpenResty: <strong>{integrationLabel(integrations.services.openresty)}</strong></span>
+              <span>pfSense: <strong>{integrationLabel(integrations.services.pfsense)}</strong></span>
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t border-slate-100 pt-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <span>Regras CVE: {integrations.services.dynamicRules.configured ? `configuradas${integrations.services.dynamicRules.lastSuccessAt ? ` · última sync ${new Date(integrations.services.dynamicRules.lastSuccessAt).toLocaleTimeString('pt-PT')}` : ' · à espera da primeira sync'}` : 'URL não configurada'}</span>
+            <span>Feeds CISA/NVD: {integrations.services.cveFeeds.cisa ? 'CISA OK' : 'CISA indisponível'} / {integrations.services.cveFeeds.nvd ? 'NVD OK' : 'NVD indisponível'}</span>
+            <span>Chaves IA configuradas: {integrations.services.ai.configuredProviders.map((provider) => provider.label).join(', ') || 'nenhuma'}</span>
+            <span>Limites IA: {integrations.services.ai.usage.dailyAnalyses}/{integrations.services.ai.usage.dailyLimit ?? '∞'} hoje · {integrations.services.ai.usage.monthlyAnalyses}/{integrations.services.ai.usage.monthlyLimit ?? '∞'} este mês</span>
+          </div>
+        </section>
+      )}
+
       {/* Strip de Métricas */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -225,6 +353,69 @@ export function OverviewView({
           </div>
         </div>
       </div>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">Tendência de tráfego</h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {metrics?.source === 'python-redis' ? 'Dados reais agregados em Redis, intervalos de 5 minutos.' : 'As métricas reais não são misturadas com a simulação.'}
+              {metrics?.observedAt && ` Atualizado ${new Date(metrics.observedAt).toLocaleTimeString('pt-PT')}.`}
+            </p>
+          </div>
+          <div className="flex gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800">
+            {([1, 7, 30] as const).map((days) => (
+              <button
+                key={days}
+                type="button"
+                aria-pressed={metricsDays === days}
+                onClick={() => setMetricsDays(days)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium ${metricsDays === days ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100' : 'text-slate-600 dark:text-slate-400'}`}
+              >
+                {days === 1 ? '24 horas' : `${days} dias`}
+              </button>
+            ))}
+          </div>
+        </div>
+        {metricsError ? (
+          <p className="mt-5 text-xs text-amber-700 dark:text-amber-400">Métricas indisponíveis: {metricsError}</p>
+        ) : metrics?.points.length ? (
+          <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_16rem]">
+            <div>
+              <div className="flex h-40 items-end gap-px rounded-lg bg-slate-50 px-2 pt-3 dark:bg-slate-950" role="img" aria-label={`Pedidos por intervalo nos últimos ${metricsDays} dias`}>
+                {chartPoints.map((point) => (
+                  <div
+                    key={point.timestamp}
+                    title={`${new Date(point.timestamp).toLocaleString('pt-PT')}: ${point.total} pedidos, ${point.blocked} bloqueados`}
+                    className="min-w-0 flex-1 rounded-t-sm bg-sky-500/80 hover:bg-sky-400"
+                    style={{ height: `${Math.max(2, point.total / chartMax * 100)}%` }}
+                  />
+                ))}
+              </div>
+              <div className="mt-2 flex justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                <span>{metrics.points[0] ? new Date(metrics.points[0].timestamp).toLocaleDateString('pt-PT') : ''}</span>
+                <span>{metrics.points.at(-1) ? new Date(metrics.points.at(-1)!.timestamp).toLocaleTimeString('pt-PT') : ''}</span>
+              </div>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div className="flex justify-between text-slate-600 dark:text-slate-300"><span>Pedidos</span><strong>{metrics.points.reduce((sum, point) => sum + point.total, 0)}</strong></div>
+              <div className="flex justify-between text-slate-600 dark:text-slate-300"><span>Bloqueados</span><strong>{metrics.points.reduce((sum, point) => sum + point.blocked, 0)}</strong></div>
+              <div className="border-t border-slate-100 pt-2 dark:border-slate-800">
+                <div className="mb-2 font-medium text-slate-700 dark:text-slate-200">Domínios com mais tráfego</div>
+                {metrics.domains.length ? metrics.domains.slice(0, 5).map((domain) => (
+                  <div key={domain.domain} className="flex justify-between gap-2 py-1 text-slate-500 dark:text-slate-400">
+                    <span className="truncate font-mono">{domain.domain}</span><span className="tabular-nums">{domain.requests}</span>
+                  </div>
+                )) : <span className="text-slate-500 dark:text-slate-400">Sem tráfego registado</span>}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="mt-5 text-xs text-slate-500 dark:text-slate-400">
+            {metrics?.source === 'node-simulation' ? 'Sem métricas em modo simulação.' : 'À espera de tráfego real do motor Python/Redis.'}
+          </p>
+        )}
+      </section>
 
       {/* Duas colunas: Fluxo recente & Resumo das Melhorias */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -373,7 +564,7 @@ export function OverviewView({
                       </span>
                       <button
                         type="button"
-                        onClick={() => void onUnbanIp(ban.ip, false)}
+                        onClick={() => void onUnbanIp(ban.ip, false).catch(() => undefined)}
                         disabled={busy}
                         className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                       >

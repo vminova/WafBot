@@ -181,7 +181,9 @@ export function SimulatorView({
               Laboratório de Inspeção & Simulador de Ataques
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-              Envie pedidos diretamente para o motor Wafbot ativo e observe o cálculo de entropia, taxa em janela deslizante e regras IIS.
+              {state.runtime?.mode === 'production'
+                ? 'Simulação isolada no painel; não envia tráfego ao motor de produção nem altera as métricas reais.'
+                : 'Envie pedidos de teste ao motor local de simulação e observe entropia, taxa em janela deslizante e regras IIS.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -192,7 +194,7 @@ export function SimulatorView({
               className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap shrink-0"
             >
               <Play className="h-3.5 w-3.5" />
-              Executar Suite Completa
+              Executar Suite de Simulação
             </button>
             <button
               type="button"

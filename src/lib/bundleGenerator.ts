@@ -34,6 +34,7 @@ import math
 import os
 import pickle
 import re
+import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -41,7 +42,7 @@ from urllib.parse import unquote
 
 import httpx
 import redis.asyncio as redis
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 from pysnmp.hlapi.v3arch.asyncio import (
     CommunityData,
@@ -65,7 +66,7 @@ MIN_WARMUP_SAMPLES = int(os.getenv("MIN_WARMUP_SAMPLES", "${config.minWarmupSamp
 BAN_TTL_SECONDS = int(os.getenv("BAN_TTL_SECONDS", "${config.banTtlSeconds}"))
 MODEL_PATH = Path(os.getenv("MODEL_PATH", "/var/lib/ai-waf/river_model.pkl"))
 INTERNAL_SECRET = os.getenv("INTERNAL_SECRET", "${config.internalSecretToken}")
-DYNAMIC_RULES_URL = os.getenv("DYNAMIC_RULES_URL", "").strip()
+DYNAMIC_RULES_URL = os.getenv("DYNAMIC_RULES_URL", "").strip() or "http://127.0.0.1:3000/api/waf/rules.json"
 PROTECT_PRIVATE_IPS = os.getenv("PROTECT_PRIVATE_IPS", "${config.protectPrivateIps ? 'true' : 'false'}").lower() == "true"
 ALLOWLIST_CIDRS = [
     ipaddress.ip_network(c.strip(), strict=False)
@@ -91,6 +92,8 @@ PFSENSE_VERIFY_TLS = os.getenv("PFSENSE_VERIFY_TLS", "${config.pfsenseVerifyTls 
 r_client = redis.from_url(REDIS_URL, decode_responses=True)
 snmp_engine = SnmpEngine()
 samples_seen = 0
+last_dynamic_rules_sync = None
+dynamic_rules_sync_error = None
 
 
 def load_or_init_model():
@@ -125,7 +128,7 @@ model = load_or_init_model()
 
 
 async def verify_internal_secret(x_waf_secret: str = Header(default="")):
-    if INTERNAL_SECRET and not hmac.compare_digest(x_waf_secret, INTERNAL_SECRET):
+    if not INTERNAL_SECRET or not hmac.compare_digest(x_waf_secret, INTERNAL_SECRET):
         raise HTTPException(status_code=401, detail="Unauthorized internal caller")
 
 
@@ -166,8 +169,7 @@ DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules(${dynamicRulesPyLiteral})
 
 
 async def dynamic_rules_sync_loop():
-    """Sincroniza novos virtual patches CVE a partir do Wafbot Radar sem reiniciar o serviço."""
-    global DYNAMIC_VIRTUAL_PATCHES
+    global DYNAMIC_VIRTUAL_PATCHES, last_dynamic_rules_sync, dynamic_rules_sync_error
     while True:
         if DYNAMIC_RULES_URL:
             try:
@@ -176,13 +178,27 @@ async def dynamic_rules_sync_loop():
                     if res.status_code == 200:
                         rules = res.json().get("rules", [])
                         DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules(rules)
+                        last_dynamic_rules_sync = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        dynamic_rules_sync_error = None
+                    else:
+                        dynamic_rules_sync_error = f"HTTP {res.status_code}"
             except Exception as exc:
+                dynamic_rules_sync_error = type(exc).__name__
                 logger.warning("Falha ao sincronizar virtual patches dinâmicos: %s", exc)
         await asyncio.sleep(120)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await r_client.ping()
+    saved_config = await r_client.get("waf:runtime_config")
+    if saved_config:
+        apply_runtime_config(json.loads(saved_config))
+    saved_rules = await r_client.get("waf:dynamic_rules")
+    if saved_rules:
+        raw_rules = json.loads(saved_rules)
+        global DYNAMIC_VIRTUAL_PATCHES
+        DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules([rule for rule in raw_rules if rule.get("enabled")])
     unban_task = asyncio.create_task(unban_scheduler())
     sync_task = asyncio.create_task(dynamic_rules_sync_loop())
     yield
@@ -203,6 +219,7 @@ class RequestData(BaseModel):
     content_length: int = 0
     body_sample: str = ""
     headers_sample: str = ""
+    host: str = ""
 
 
 class FeedbackData(BaseModel):
@@ -242,7 +259,7 @@ EVASION_PATTERNS = [
     (re.compile(r"%25(?:2e|2f|5c|00|3b)", re.I), 0.42, "IIS_DOUBLE_ENCODE"),
     (re.compile(r";\\.(?:js|css|png|jpg|gif|ico|svg)/", re.I), 0.45, "IIS_SEMICOLON_BYPASS"),
     (re.compile(r"(?:%5c|\\\\|/\\.\\.?/|/[^/]+\\.\\s*/|;/)", re.I), 0.52, "IIS_PATH_EQUIV_BYPASS"),
-    (re.compile(r"(?:<%@?\\s*(?:page|assembly|import)|runat\\s*=\\s*[\"']?server|compileroptions\\s*=|system\\.diagnostics\\.process|assembly\\.load|objectdataprovider|typeconfusedelegate|binaryformatter|cmd\\.exe\\s*/c)", re.I), 0.65, "ASPNET_NEMESIIS_RCE"),
+    (re.compile(r"(?:<%@?\\s*(?:page|assembly|import)|runat\\s*=\\s*[\\x22']?server|compileroptions\\s*=|system\\.diagnostics\\.process|assembly\\.load|objectdataprovider|typeconfusedelegate|binaryformatter|cmd\\.exe\\s*/c)", re.I), 0.65, "ASPNET_NEMESIIS_RCE"),
     (re.compile(r"::\\$data", re.I), 0.55, "IIS_NTFS_ADS"),
     (re.compile(r"~[1-4](?:\\*|\\.|/|$)", re.I), 0.35, "IIS_SHORTNAME_TILDE"),
     (re.compile(r"(?:\\.\\.[/\\\\]|%2e%2e[%2f%5c])", re.I), 0.42, "PATH_TRAVERSAL"),
@@ -317,6 +334,7 @@ async def trigger_snmp(attacker_ip: str, score: float, reason: str, url: str):
                 ("1.3.6.1.4.1.99999.1.4", url[:150]),
             ),
         )
+        await r_client.incr("waf:stats:traps")
     except Exception as exc:
         logger.error("[SNMP Erro] %s", exc)
 
@@ -381,8 +399,10 @@ async def ban_ip_pfsense(attacker_ip: str):
 
 
 async def sync_pfsense_alias_remove(ips_to_remove: list[str]):
-    if not PFSENSE_ENABLED or not PFSENSE_TOKEN:
-        return
+    if not PFSENSE_ENABLED:
+        return True
+    if not PFSENSE_TOKEN:
+        return False
     async with r_client.lock("lock:pfsense_alias", timeout=10):
         try:
             async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
@@ -392,8 +412,7 @@ async def sync_pfsense_alias_remove(ips_to_remove: list[str]):
                     else f"{PFSENSE_URL}/api/v1/firewall/alias?name={PFSENSE_ALIAS}"
                 )
                 res = await client.get(endpoint, headers=pfsense_headers())
-                if res.status_code != 200:
-                    return
+                res.raise_for_status()
                 payload = res.json().get("data", {})
                 target = (
                     next((a for a in payload if a.get("name") == PFSENSE_ALIAS), None)
@@ -401,7 +420,7 @@ async def sync_pfsense_alias_remove(ips_to_remove: list[str]):
                     else payload
                 )
                 if not target:
-                    return
+                    return False
                 raw_addr = target.get("address", [])
                 addresses = raw_addr.split() if isinstance(raw_addr, str) else list(raw_addr)
                 filtered = [ip for ip in addresses if ip not in ips_to_remove]
@@ -412,35 +431,320 @@ async def sync_pfsense_alias_remove(ips_to_remove: list[str]):
                         else f"{PFSENSE_URL}/api/v1/firewall/alias"
                     )
                     method = client.patch if PFSENSE_API_VERSION == "v2" else client.put
-                    await method(
+                    update = await method(
                         update_url,
                         headers=pfsense_headers(),
                         json={"id": target.get("id"), "name": PFSENSE_ALIAS, "type": "host", "address": filtered},
                     )
+                    update.raise_for_status()
                     apply_url = (
                         f"{PFSENSE_URL}/api/v2/firewall/apply"
                         if PFSENSE_API_VERSION == "v2"
                         else f"{PFSENSE_URL}/api/v1/firewall/apply"
                     )
-                    await client.post(apply_url, headers=pfsense_headers())
-                    logger.info("[pfSense %s] TTL expirado, removidos: %s", PFSENSE_API_VERSION, ips_to_remove)
+                    applied = await client.post(apply_url, headers=pfsense_headers())
+                    applied.raise_for_status()
+                return True
         except Exception as exc:
             logger.error("[pfSense Unban Erro] %s", exc)
+            return False
+
+
+class RuntimeConfig(BaseModel):
+    shadowMode: bool | None = None
+    blockThreshold: float | None = None
+    minWarmupSamples: int | None = None
+    banTtlSeconds: int | None = None
+    protectPrivateIps: bool | None = None
+    allowlistCidrs: list[str] | None = None
+    snmpEnabled: bool | None = None
+    snmpHost: str | None = None
+    snmpPort: int | None = None
+
+
+class DynamicRulesRequest(BaseModel):
+    rules: list[dict]
+
+
+def apply_runtime_config(values: dict) -> dict:
+    global SHADOW_MODE, BLOCK_THRESHOLD, MIN_WARMUP_SAMPLES, BAN_TTL_SECONDS
+    global PROTECT_PRIVATE_IPS, ALLOWLIST_CIDRS, SNMP_ENABLED, SNMP_HOST, SNMP_PORT
+    if "shadowMode" in values:
+        SHADOW_MODE = bool(values["shadowMode"])
+    if "blockThreshold" in values:
+        BLOCK_THRESHOLD = float(values["blockThreshold"])
+    if "minWarmupSamples" in values:
+        MIN_WARMUP_SAMPLES = int(values["minWarmupSamples"])
+    if "banTtlSeconds" in values:
+        BAN_TTL_SECONDS = int(values["banTtlSeconds"])
+    if "protectPrivateIps" in values:
+        PROTECT_PRIVATE_IPS = bool(values["protectPrivateIps"])
+    if "allowlistCidrs" in values:
+        ALLOWLIST_CIDRS = [ipaddress.ip_network(value, strict=False) for value in values["allowlistCidrs"]]
+    if "snmpEnabled" in values:
+        SNMP_ENABLED = bool(values["snmpEnabled"])
+    if "snmpHost" in values:
+        SNMP_HOST = str(values["snmpHost"])
+    if "snmpPort" in values:
+        SNMP_PORT = int(values["snmpPort"])
+    return {
+        "shadowMode": SHADOW_MODE,
+        "blockThreshold": BLOCK_THRESHOLD,
+        "minWarmupSamples": MIN_WARMUP_SAMPLES,
+        "banTtlSeconds": BAN_TTL_SECONDS,
+        "protectPrivateIps": PROTECT_PRIVATE_IPS,
+        "allowlistCidrs": [str(value) for value in ALLOWLIST_CIDRS],
+        "snmpEnabled": SNMP_ENABLED,
+        "snmpHost": SNMP_HOST,
+        "snmpPort": SNMP_PORT,
+    }
+
+
+def system_resource_metrics():
+    memory_total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    memory_available = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+    try:
+        memory_limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        memory_current = int(Path("/sys/fs/cgroup/memory.current").read_text().strip())
+        if memory_limit != "max" and int(memory_limit) > 0:
+            memory_total = int(memory_limit)
+            memory_available = max(0, memory_total - memory_current)
+    except (OSError, ValueError):
+        pass
+    cpu_cores = float(os.cpu_count() or 1)
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max" and int(period) > 0:
+            cpu_cores = max(0.1, int(quota) / int(period))
+    except (OSError, ValueError):
+        pass
+    disk = shutil.disk_usage("/")
+    try:
+        cpu_load_1m = round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        cpu_load_1m = None
+    return {
+        "cpuLoad1m": cpu_load_1m,
+        "cpuCores": round(cpu_cores, 2),
+        "memoryUsedPercent": round((memory_total - memory_available) / max(memory_total, 1) * 100, 1),
+        "diskUsedPercent": round(disk.used / max(disk.total, 1) * 100, 1),
+        "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
 
 
 @app.get("/health")
 async def health():
+    try:
+        await r_client.ping()
+        redis_ok = True
+    except Exception:
+        redis_ok = False
     return {
-        "status": "ok",
+        "status": "ok" if redis_ok else "degraded",
+        "redis": redis_ok,
         "shadow_mode": SHADOW_MODE,
         "samples_seen": samples_seen,
         "model_ready": samples_seen >= MIN_WARMUP_SAMPLES,
     }
 
 
+@app.get("/admin/state", dependencies=[Depends(verify_internal_secret)])
+async def admin_state():
+    await r_client.ping()
+    counters = await r_client.mget(
+        "waf:stats:total", "waf:stats:allowed", "waf:stats:shadow", "waf:stats:blocked",
+        "waf:stats:traps", "waf:stats:latency_sum"
+    )
+    bans = await r_client.zrange("pfsense:ban_expiries", 0, -1, withscores=True)
+    config_raw = await r_client.get("waf:runtime_config")
+    rules_raw = await r_client.get("waf:dynamic_rules")
+    rules = json.loads(rules_raw) if rules_raw else []
+    now = time.time()
+    return {
+        "status": "ok",
+        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "shadow_mode": SHADOW_MODE,
+        "samples_seen": samples_seen,
+        "model_ready": samples_seen >= MIN_WARMUP_SAMPLES,
+        "config": json.loads(config_raw) if config_raw else apply_runtime_config({}),
+        "stats": {
+            "totalRequests": int(counters[0] or 0),
+            "allowedRequests": int(counters[1] or 0),
+            "shadowAlerts": int(counters[2] or 0),
+            "blockedRequests": int(counters[3] or 0),
+            "samplesLearned": samples_seen,
+            "activeBans": len(bans),
+            "snmpTrapsSent": int(counters[4] or 0),
+            "avgLatencyMs": round(float(counters[5] or 0) / max(int(counters[0] or 0), 1), 2),
+            "modelReady": samples_seen >= MIN_WARMUP_SAMPLES,
+            "activeDynamicRules": sum(1 for rule in rules if rule.get("enabled")),
+        },
+        "bans": [
+            {"ip": ip, "remaining_seconds": max(0, int(expiry - now))}
+            for ip, expiry in bans
+        ],
+        "system": system_resource_metrics(),
+        "dynamic_rules": rules,
+    }
+
+
+@app.get("/admin/integrations", dependencies=[Depends(verify_internal_secret)])
+async def admin_integrations():
+    try:
+        await r_client.ping()
+        redis_status = "ok"
+    except Exception:
+        redis_status = "error"
+
+    if not PFSENSE_ENABLED:
+        pfsense_status = "disabled"
+    elif not PFSENSE_TOKEN or (PFSENSE_API_VERSION == "v1" and not PFSENSE_CLIENT_ID):
+        pfsense_status = "missing_credentials"
+    else:
+        try:
+            endpoint = (
+                f"{PFSENSE_URL}/api/v2/firewall/aliases"
+                if PFSENSE_API_VERSION == "v2"
+                else f"{PFSENSE_URL}/api/v1/firewall/alias?name={PFSENSE_ALIAS}"
+            )
+            async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
+                response = await client.get(endpoint, headers=pfsense_headers())
+            if response.status_code != 200:
+                pfsense_status = f"http_{response.status_code}"
+            else:
+                data = response.json().get("data", {})
+                alias = (
+                    next((item for item in data if item.get("name") == PFSENSE_ALIAS), None)
+                    if isinstance(data, list)
+                    else data
+                )
+                pfsense_status = "ok" if alias else "alias_missing"
+        except Exception as exc:
+            pfsense_status = type(exc).__name__
+
+    return {
+        "engine": "ok",
+        "redis": redis_status,
+        "pfsense": pfsense_status,
+        "dynamicRules": {
+            "configured": bool(DYNAMIC_RULES_URL),
+            "lastSuccessAt": last_dynamic_rules_sync,
+            "error": dynamic_rules_sync_error,
+        },
+    }
+
+
+@app.get("/admin/metrics", dependencies=[Depends(verify_internal_secret)])
+async def admin_metrics(days: int = Query(default=1, ge=1, le=30)):
+    now = int(time.time())
+    first_bucket = int((now - days * 24 * 60 * 60) // 300) * 300
+    last_bucket = int(now // 300) * 300
+    buckets = list(range(first_bucket, last_bucket + 1, 300))
+    pipe = r_client.pipeline()
+    for bucket in buckets:
+        pipe.hgetall(f"waf:stats:bucket:{bucket}")
+    snapshots = await pipe.execute()
+    points = []
+    domain_totals = {}
+    for bucket, data in zip(buckets, snapshots):
+        values = data or {}
+        for key, value in values.items():
+            if key.startswith("domain:"):
+                domain = key.removeprefix("domain:")
+                domain_totals[domain] = domain_totals.get(domain, 0) + int(value)
+        points.append({
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(bucket)),
+            "total": int(values.get("total", 0)),
+            "allowed": int(values.get("allowed", 0)),
+            "shadow": int(values.get("shadow", 0)),
+            "blocked": int(values.get("blocked", 0)),
+        })
+    return {
+        "source": "python-redis",
+        "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "rangeDays": days,
+        "bucketSeconds": 300,
+        "points": points,
+        "domains": sorted(
+            [{"domain": domain, "requests": count} for domain, count in domain_totals.items()],
+            key=lambda item: item["requests"],
+            reverse=True,
+        )[:10],
+    }
+
+
+@app.post("/admin/config", dependencies=[Depends(verify_internal_secret)])
+async def update_runtime_config(req: RuntimeConfig):
+    values = req.dict(exclude_none=True)
+    if "blockThreshold" in values and not 0.4 <= values["blockThreshold"] <= 0.98:
+        raise HTTPException(status_code=422, detail="blockThreshold fora do intervalo permitido")
+    if "minWarmupSamples" in values and not 0 <= values["minWarmupSamples"] <= 5000:
+        raise HTTPException(status_code=422, detail="minWarmupSamples fora do intervalo permitido")
+    if "banTtlSeconds" in values and not 60 <= values["banTtlSeconds"] <= 604800:
+        raise HTTPException(status_code=422, detail="banTtlSeconds fora do intervalo permitido")
+    if "snmpPort" in values and not 1 <= values["snmpPort"] <= 65535:
+        raise HTTPException(status_code=422, detail="snmpPort fora do intervalo permitido")
+    if "allowlistCidrs" in values:
+        try:
+            for cidr in values["allowlistCidrs"]:
+                ipaddress.ip_network(cidr, strict=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="CIDR inválido") from exc
+    current = await r_client.get("waf:runtime_config")
+    merged = json.loads(current) if current else apply_runtime_config({})
+    merged.update(values)
+    await r_client.set("waf:runtime_config", json.dumps(merged))
+    applied = apply_runtime_config(merged)
+    return {"applied": True, "config": applied}
+
+
+@app.post("/admin/rules", dependencies=[Depends(verify_internal_secret)])
+async def update_dynamic_rules(req: DynamicRulesRequest):
+    global DYNAMIC_VIRTUAL_PATCHES
+    valid_rules = []
+    for rule in req.rules:
+        if not isinstance(rule, dict) or not rule.get("ruleId") or not rule.get("pattern"):
+            raise HTTPException(status_code=422, detail="Regra dinâmica inválida")
+        try:
+            re.compile(rule["pattern"], re.I)
+        except re.error as exc:
+            raise HTTPException(status_code=422, detail="Expressão regular inválida") from exc
+        valid_rules.append(rule)
+    compiled = compile_dynamic_rules([rule for rule in valid_rules if rule.get("enabled")])
+    await r_client.set("waf:dynamic_rules", json.dumps(valid_rules))
+    DYNAMIC_VIRTUAL_PATCHES = compiled
+    return {"applied": True, "active_rules": len(compiled)}
+
+
+async def record_request_result(action: str, started_at: float, host: str = ""):
+    bucket = int(time.time() // 300) * 300
+    bucket_key = f"waf:stats:bucket:{bucket}"
+    domain = re.sub(r"[^a-z0-9.:-]", "", host.lower()[:253]) or "unknown"
+    pipe = r_client.pipeline()
+    pipe.incr("waf:stats:total")
+    pipe.hincrby(bucket_key, "total", 1)
+    pipe.hincrby(bucket_key, f"domain:{domain}", 1)
+    if action == "BLOCK":
+        pipe.incr("waf:stats:blocked")
+        pipe.hincrby(bucket_key, "blocked", 1)
+        pipe.hincrby(bucket_key, f"blocked_domain:{domain}", 1)
+    elif action == "SHADOW_ALERT":
+        pipe.incr("waf:stats:shadow")
+        pipe.hincrby(bucket_key, "shadow", 1)
+    else:
+        pipe.incr("waf:stats:allowed")
+        pipe.hincrby(bucket_key, "allowed", 1)
+    pipe.hincrbyfloat(bucket_key, "latency_sum", (time.perf_counter() - started_at) * 1000)
+    pipe.incrbyfloat("waf:stats:latency_sum", (time.perf_counter() - started_at) * 1000)
+    pipe.expire(bucket_key, 31 * 24 * 60 * 60)
+    await pipe.execute()
+
+
 @app.post("/analyze", dependencies=[Depends(verify_internal_secret)])
 async def analyze(req: RequestData, bg: BackgroundTasks):
+    started_at = time.perf_counter()
     if is_protected_ip(req.ip):
+        await record_request_result("ALLOW", started_at, req.host)
         return {"action": "ALLOW", "score": 0.0, "reason": "allowlist"}
 
     features = await extract_features(req)
@@ -450,14 +754,18 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
     score = min(model.score_one(features) + boost, 1.0)
     model_ready = samples_seen >= MIN_WARMUP_SAMPLES
 
+    action = "ALLOW"
     if score >= BLOCK_THRESHOLD:
         reason = "+".join(reasons[:2]) if reasons else "AI_Behavioral_Sequence"
         bg.add_task(trigger_snmp, req.ip, score, reason, req.url)
-        if not SHADOW_MODE and (model_ready or boost >= 0.45):
+        if SHADOW_MODE or (not model_ready and boost < 0.45):
+            action = "SHADOW_ALERT"
+        else:
+            action = "BLOCK"
             bg.add_task(ban_ip_pfsense, req.ip)
-            return {"action": "BLOCK", "score": score, "reason": reason}
 
-    return {"action": "ALLOW", "score": score}
+    await record_request_result(action, started_at, req.host)
+    return {"action": action, "score": score, "reason": reason if score >= BLOCK_THRESHOLD else ""}
 
 
 @app.post("/learn", dependencies=[Depends(verify_internal_secret)])
@@ -503,16 +811,31 @@ async def unban_ip(req: UnbanRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="IP inválido")
 
-    await r_client.delete(f"banned:{raw_ip}", f"err:{raw_ip}", f"rate:{raw_ip}")
-    await r_client.zrem("pfsense:ban_expiries", raw_ip)
-    await sync_pfsense_alias_remove([raw_ip])
+    exists = bool(await r_client.get(f"banned:{raw_ip}")) or await r_client.zscore("pfsense:ban_expiries", raw_ip) is not None
+    firewall_synced = await sync_pfsense_alias_remove([raw_ip])
+    if not firewall_synced:
+        raise HTTPException(status_code=502, detail="pfSense não confirmou a remoção do IP; Redis não foi alterado")
+
+    pipe = r_client.pipeline()
+    pipe.delete(f"banned:{raw_ip}", f"err:{raw_ip}", f"rate:{raw_ip}")
+    pipe.zrem("pfsense:ban_expiries", raw_ip)
+    await pipe.execute()
 
     if req.allowlist:
         net = ipaddress.ip_network(f"{addr}/{addr.max_prefixlen}", strict=False)
         if net not in ALLOWLIST_CIDRS:
             ALLOWLIST_CIDRS.append(net)
+        current = await r_client.get("waf:runtime_config")
+        config = json.loads(current) if current else apply_runtime_config({})
+        config["allowlistCidrs"] = [str(value) for value in ALLOWLIST_CIDRS]
+        await r_client.set("waf:runtime_config", json.dumps(config))
 
-    return {"unbanned": raw_ip, "allowlisted": req.allowlist}
+    return {
+        "unbanned": raw_ip,
+        "removed": exists,
+        "allowlisted": req.allowlist,
+        "firewall_synced": firewall_synced,
+    }
 `;
 
   const wafLua = `local http = require 'resty.http'
@@ -579,7 +902,8 @@ function _M.inspect()
         url = ngx.var.request_uri,
         content_length = tonumber(ngx.var.content_length) or 0,
         body_sample = body_sample,
-        headers_sample = headers_sample
+        headers_sample = headers_sample,
+        host = tostring(h['host'] or ngx.var.host or '')
     }, 80)
 
     if res and res.status == 200 and res.body then
@@ -886,8 +1210,8 @@ MIN_WARMUP_SAMPLES=${config.minWarmupSamples}
 BAN_TTL_SECONDS=${config.banTtlSeconds}
 MODEL_PATH=/var/lib/ai-waf/river_model.pkl
 INTERNAL_SECRET=${config.internalSecretToken}
-# Opcional: URL do endpoint /api/waf/rules.json do Wafbot Radar para hot-reload de CVEs
-DYNAMIC_RULES_URL=
+# URL de sincronização de virtual patches CVE do Radar WafBot
+DYNAMIC_RULES_URL=http://127.0.0.1:3000/api/waf/rules.json
 
 # Proteção de Redes & Allowlist
 PROTECT_PRIVATE_IPS=${config.protectPrivateIps ? 'true' : 'false'}
@@ -1128,45 +1452,14 @@ set -euo pipefail
 
 REPO_DIR="\${WAFBOT_REPO_DIR:-/opt/wafbot-ui}"
 WAF_DIR="\${WAFBOT_WAF_DIR:-/opt/wafbot}"
-GIT_URL="\${WAFBOT_GIT_URL:-https://github.com/vminova/WafBot.git}"
-BRANCH="\${WAFBOT_BRANCH:-main}"
+UPDATE_SCRIPT="$REPO_DIR/scripts/update-from-git.sh"
 
-echo "==> [WafBot by vminova] A atualizar a partir de $GIT_URL ($BRANCH)..."
-
-if ! command -v git &> /dev/null || ! command -v curl &> /dev/null; then
-    apt-get update && apt-get install -y curl ca-certificates git
+if [ ! -x "$UPDATE_SCRIPT" ]; then
+    echo "ERRO: script de atualização do painel não encontrado em $UPDATE_SCRIPT." >&2
+    exit 1
 fi
 
-if ! command -v node &> /dev/null || [ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 20 ]; then
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-    apt-get install -y nodejs
-fi
-
-if [ ! -d "$REPO_DIR/.git" ]; then
-    mkdir -p "$(dirname "$REPO_DIR")"
-    git clone -b "$BRANCH" "$GIT_URL" "$REPO_DIR"
-else
-    git -C "$REPO_DIR" fetch origin "$BRANCH"
-    git -C "$REPO_DIR" pull --ff-only origin "$BRANCH"
-fi
-
-cd "$REPO_DIR"
-npm install --no-audit --no-fund
-npm run build
-
-echo "==> A atualizar ficheiros em $WAF_DIR (sem alterar o .env)..."
-./node_modules/.bin/tsx scripts/export-bundle.ts "$WAF_DIR"
-
-if [ -f "$WAF_DIR/.env" ]; then
-    cd "$WAF_DIR"
-    ./setup.sh
-fi
-
-if systemctl list-unit-files | grep -q '^wafbot-ui.service'; then
-    systemctl restart wafbot-ui
-fi
-
-echo "==> WafBot by vminova atualizado com sucesso!"
+exec env WAFBOT_REPO_DIR="$REPO_DIR" WAFBOT_WAF_DIR="$WAF_DIR" bash "$UPDATE_SCRIPT"
 `;
 
   const manualMd = `# Manual de Instalação · WafBot by vminova (Drop-in-Place · 2 IIS :443)

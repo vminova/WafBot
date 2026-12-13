@@ -19,4 +19,12 @@ export interface AiProviderOption {
 export interface AiConfigSnapshot {
   selection: AiSelection;
   providers: AiProviderOption[];
+  usage: {
+    day: string;
+    month: string;
+    dailyAnalyses: number;
+    monthlyAnalyses: number;
+    dailyLimit: number | null;
+    monthlyLimit: number | null;
+  };
 }

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,7 @@ export interface InstalledCertInfo {
   validTo: string | null;
   daysRemaining: number | null;
   hasPrivateKey: boolean;
+  fingerprint: string | null;
 }
 
 export interface CertInventoryResponse {
@@ -81,12 +83,47 @@ function reloadOpenresty(): { reloaded: boolean; message?: string } {
   try {
     execFileSync('openresty', ['-t'], { stdio: 'pipe' });
     execFileSync('systemctl', ['reload', 'openresty'], { stdio: 'pipe' });
-    return { reloaded: true, message: 'OpenResty validado e recarregado com os novos certificados SNI.' };
+    execFileSync('systemctl', ['is-active', '--quiet', 'openresty'], { stdio: 'pipe' });
+    return { reloaded: true, message: 'OpenResty validado, recarregado e ativo com os certificados SNI.' };
   } catch (err) {
     return {
       reloaded: false,
       message: err instanceof Error ? err.message : 'Falha ao recarregar OpenResty.',
     };
+  }
+}
+
+function backupCertificatePath(rootDir: string, targetPath: string): string | null {
+  if (!fs.existsSync(targetPath)) return null;
+  const backupDirectory = path.join(rootDir, 'backups');
+  fs.mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
+  fs.chmodSync(backupDirectory, 0o700);
+  const backupPath = path.join(
+    backupDirectory,
+    `${path.basename(targetPath)}-${Date.now()}-${randomBytes(4).toString('hex')}`
+  );
+  fs.cpSync(targetPath, backupPath, { recursive: true, preserveTimestamps: true });
+  if (fs.statSync(backupPath).isDirectory()) {
+    const privateKeyPath = path.join(backupPath, 'privkey.pem');
+    if (fs.existsSync(privateKeyPath)) fs.chmodSync(privateKeyPath, 0o600);
+  } else if (path.basename(targetPath) === 'privkey.pem') {
+    fs.chmodSync(backupPath, 0o600);
+  }
+  return backupPath;
+}
+
+function restoreCertificatePath(targetPath: string, backupPath: string | null): void {
+  fs.rmSync(targetPath, { recursive: true, force: true });
+  if (backupPath) fs.cpSync(backupPath, targetPath, { recursive: true, preserveTimestamps: true });
+}
+
+function captureCertificateChange(
+  rootDir: string,
+  changes: Array<{ targetPath: string; backupPath: string | null }>,
+  targetPath: string
+): void {
+  if (!changes.some((change) => change.targetPath === targetPath)) {
+    changes.push({ targetPath, backupPath: backupCertificatePath(rootDir, targetPath) });
   }
 }
 
@@ -96,6 +133,7 @@ function parseX509Metadata(pemPath: string): {
   validTo: string | null;
   daysRemaining: number | null;
   hosts: string[];
+  fingerprint: string | null;
 } {
   const subjectOut = execFileSync('openssl', ['x509', '-in', pemPath, '-noout', '-subject'], {
     encoding: 'utf-8',
@@ -139,6 +177,14 @@ function parseX509Metadata(pemPath: string): {
     validTo && parsedDate
       ? Math.ceil((parsedDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
       : null;
+  let fingerprint: string | null = null;
+  try {
+    fingerprint = execFileSync('openssl', ['x509', '-in', pemPath, '-noout', '-fingerprint', '-sha256'], {
+      encoding: 'utf-8',
+    }).trim().split('=').at(-1)?.replaceAll(':', '').toLowerCase() ?? null;
+  } catch {
+    fingerprint = null;
+  }
 
   return {
     subject: subjectOut.replace(/^subject=/i, '').trim(),
@@ -146,6 +192,7 @@ function parseX509Metadata(pemPath: string): {
     validTo,
     daysRemaining,
     hosts: Array.from(hostsSet),
+    fingerprint,
   };
 }
 
@@ -187,6 +234,7 @@ export function listCertificates(): CertInventoryResponse {
         validTo: meta.validTo,
         daysRemaining: meta.daysRemaining,
         hasPrivateKey: fs.existsSync(keyPath),
+        fingerprint: meta.fingerprint,
       });
     } catch {
       certificates.push({
@@ -197,6 +245,7 @@ export function listCertificates(): CertInventoryResponse {
         validTo: null,
         daysRemaining: null,
         hasPrivateKey: fs.existsSync(keyPath),
+        fingerprint: null,
       });
     }
   }
@@ -215,6 +264,7 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
   const { rootDir, domainsDir, isProductionDir } = resolveCertsPaths();
   const importedDomains = new Set<string>();
   const errors: Array<{ filename: string; error: string }> = [];
+  const modifiedPaths: Array<{ targetPath: string; backupPath: string | null }> = [];
   let importedFiles = 0;
 
   for (const item of files) {
@@ -271,6 +321,7 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
         }
         const sniKey = host.startsWith('*.') ? `wildcard.${host.slice(2)}` : host;
         const targetDomainDir = path.join(domainsDir, sniKey);
+        captureCertificateChange(rootDir, modifiedPaths, targetDomainDir);
         fs.mkdirSync(targetDomainDir, { recursive: true });
         fs.writeFileSync(path.join(targetDomainDir, 'fullchain.pem'), fullchainContent, 'utf-8');
         fs.writeFileSync(path.join(targetDomainDir, 'privkey.pem'), keyContent, {
@@ -284,6 +335,8 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
       const fallbackCert = path.join(rootDir, 'fullchain.pem');
       const fallbackKey = path.join(rootDir, 'privkey.pem');
       if (!fs.existsSync(fallbackCert) || !fs.existsSync(fallbackKey)) {
+        captureCertificateChange(rootDir, modifiedPaths, fallbackCert);
+        captureCertificateChange(rootDir, modifiedPaths, fallbackKey);
         fs.writeFileSync(fallbackCert, fullchainContent, 'utf-8');
         fs.writeFileSync(fallbackKey, keyContent, { encoding: 'utf-8', mode: 0o600 });
       }
@@ -306,6 +359,14 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
     isProductionDir && importedDomains.size > 0
       ? reloadOpenresty()
       : { reloaded: false, message: undefined };
+  if (isProductionDir && importedDomains.size > 0 && !reload.reloaded) {
+    for (const change of modifiedPaths.reverse()) {
+      restoreCertificatePath(change.targetPath, change.backupPath);
+    }
+    importedDomains.clear();
+    importedFiles = 0;
+    errors.push({ filename: 'OpenResty', error: reload.message ?? 'O novo certificado não foi ativado.' });
+  }
 
   return {
     importedFiles,
@@ -325,7 +386,7 @@ export function deleteCertificate(sniKey: string): {
   if (!/^[a-z0-9._-]+$/i.test(sniKey) || sniKey.includes('..')) {
     throw new Error('Identificador de domínio inválido.');
   }
-  const { domainsDir, isProductionDir } = resolveCertsPaths();
+  const { rootDir, domainsDir, isProductionDir } = resolveCertsPaths();
   const targetDir = path.join(domainsDir, sniKey);
   if (!fs.existsSync(targetDir)) {
     return {
@@ -334,8 +395,14 @@ export function deleteCertificate(sniKey: string): {
       inventory: listCertificates(),
     };
   }
+  const backupPath = backupCertificatePath(rootDir, targetDir);
   fs.rmSync(targetDir, { recursive: true, force: true });
   const reload = isProductionDir ? reloadOpenresty() : { reloaded: false };
+  if (isProductionDir && !reload.reloaded) {
+    restoreCertificatePath(targetDir, backupPath);
+    const restored = reloadOpenresty();
+    throw new Error(restored.reloaded ? 'O novo estado de certificados foi recusado; certificado anterior restaurado.' : 'O novo estado de certificados falhou e a reativação do certificado anterior também falhou.');
+  }
   return {
     deleted: true,
     openrestyReloaded: reload.reloaded,

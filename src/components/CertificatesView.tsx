@@ -19,6 +19,7 @@ interface InstalledCertInfo {
   validTo: string | null;
   daysRemaining: number | null;
   hasPrivateKey: boolean;
+  fingerprint: string | null;
 }
 
 interface CertInventoryResponse {
@@ -57,6 +58,15 @@ export function CertificatesView() {
   const [result, setResult] = useState<UploadSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedPs, setCopiedPs] = useState(false);
+  const duplicateFingerprints = new Set(
+    (inventory?.certificates ?? [])
+      .map((certificate) => certificate.fingerprint)
+      .filter((fingerprint): fingerprint is string => Boolean(fingerprint))
+      .filter((fingerprint, _index, fingerprints) => fingerprints.indexOf(fingerprint) !== fingerprints.lastIndexOf(fingerprint))
+  );
+  const expiringCertificates = (inventory?.certificates ?? []).filter(
+    (certificate) => certificate.daysRemaining !== null && certificate.daysRemaining <= 30
+  );
 
   const psExportSnippet = `mkdir C:\\pfx_export
 $pw = ConvertTo-SecureString "SenhaTemp123!" -Force -AsPlainText
@@ -389,6 +399,18 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
           </button>
         </div>
 
+        {expiringCertificates.length > 0 && (
+          <div className="mx-6 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+            {expiringCertificates.length} certificado(s) expiram ou já expiraram nos próximos 30 dias.
+            {' '}Verifica os prazos de 30, 15 e 7 dias na tabela.
+          </div>
+        )}
+        {duplicateFingerprints.size > 0 && (
+          <div className="mx-6 mt-3 rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/30 dark:text-sky-200">
+            Foram detetados certificados com o mesmo fingerprint SHA-256 em vários domínios.
+          </div>
+        )}
+
         {loading ? (
           <div className="p-8 text-center text-xs text-slate-500">A ler certificados...</div>
         ) : !inventory || inventory.certificates.length === 0 ? (
@@ -411,7 +433,12 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
                 {inventory.certificates.map((cert) => (
                   <tr key={cert.sniKey} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                     <td className="px-6 py-3 font-mono font-medium text-slate-900 dark:text-slate-100">
-                      {cert.domain}
+                      <div>{cert.domain}</div>
+                      {cert.fingerprint && duplicateFingerprints.has(cert.fingerprint) && (
+                        <span className="mt-1 inline-flex rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-sans text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                          Duplicado
+                        </span>
+                      )}
                     </td>
                     <td className="px-6 py-3 text-slate-600 dark:text-slate-400 max-w-xs truncate">
                       {cert.issuer}
@@ -420,9 +447,13 @@ Get-ChildItem Cert:\\LocalMachine\\My | Where-Object { $_.HasPrivateKey } | ForE
                       {cert.validTo ? (
                         <span
                           className={
-                            cert.daysRemaining !== null && cert.daysRemaining < 15
-                              ? 'text-red-600 dark:text-red-400 font-semibold'
-                              : ''
+                            cert.daysRemaining !== null && cert.daysRemaining <= 7
+                              ? 'text-red-700 dark:text-red-400 font-semibold'
+                              : cert.daysRemaining !== null && cert.daysRemaining <= 15
+                                ? 'text-orange-700 dark:text-orange-400 font-semibold'
+                                : cert.daysRemaining !== null && cert.daysRemaining <= 30
+                                  ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                  : ''
                           }
                         >
                           {cert.validTo.slice(0, 10)} ({cert.daysRemaining}d)

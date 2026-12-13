@@ -2,11 +2,23 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import { isIP } from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { WafbotEngine, validateRuleAgainstSandbox } from './src/lib/wafEngine.ts';
+import { DEFAULT_WAF_CONFIG, WafbotEngine, validateRuleAgainstSandbox } from './src/lib/wafEngine.ts';
+import { readRecord, recordHistory, writeRecord } from './src/lib/persistence.ts';
+import {
+  applyProductionConfig,
+  applyProductionRules,
+  fetchProductionState,
+  fetchProductionIntegrations,
+  fetchProductionMetrics,
+  isProductionEngineRequired,
+  unbanProductionIp,
+} from './src/lib/productionEngine.ts';
 import {
   analyzeCveAndSynthesizePatch,
   fetchLiveCveFeeds,
@@ -25,12 +37,22 @@ import {
   isValidAiSelection,
 } from './src/lib/aiProvider.ts';
 import type { AiSelection } from './src/types/ai.ts';
-import type { CveAdvisoryItem, DynamicPatchRule, WafConfig } from './src/types/waf.ts';
+import type {
+  CveAdvisoryItem,
+  DynamicPatchRule,
+  WafConfig,
+  WafTelemetryState,
+} from './src/types/waf.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const engine = new WafbotEngine();
+const persistedWafConfigRecord = readRecord<Partial<WafConfig> | null>('waf.config', null);
+const persistedWafConfig = persistedWafConfigRecord ?? {};
+const engine = new WafbotEngine({ ...DEFAULT_WAF_CONFIG, ...persistedWafConfig });
+const persistedDynamicRulesRecord = readRecord<DynamicPatchRule[] | null>('waf.dynamic_rules', null);
+const persistedDynamicRules = persistedDynamicRulesRecord ?? [];
+for (const rule of persistedDynamicRules) engine.upsertDynamicRule(rule);
 
 const cveMonitorState: {
   items: CveAdvisoryItem[];
@@ -97,6 +119,19 @@ const cveMonitorState: {
   errors: [],
 };
 
+const savedCveItems = readRecord<CveAdvisoryItem[]>('cve.items', []);
+if (savedCveItems.length > 0) cveMonitorState.items = savedCveItems;
+const savedCveConfig = readRecord<Pick<typeof cveMonitorState, 'autoMonitorEnabled' | 'autoApplyPatches'>>(
+  'cve.config',
+  { autoMonitorEnabled: false, autoApplyPatches: true }
+);
+Object.assign(cveMonitorState, savedCveConfig);
+const savedCveSync = readRecord<Pick<typeof cveMonitorState, 'lastSync' | 'sourcesOk' | 'errors'>>(
+  'cve.sync',
+  { lastSync: null, sourcesOk: { cisa: false, nvd: false }, errors: [] }
+);
+Object.assign(cveMonitorState, savedCveSync);
+
 const AI_SELECTION_PATH =
   process.env.WAFBOT_AI_SELECTION_PATH?.trim() || '/var/lib/wafbot-ui/ai-selection.json';
 
@@ -136,6 +171,192 @@ function saveAiSelection(selection: AiSelection): void {
 
 let selectedAi = loadAiSelection();
 
+type AiUsageWindow = { day: string; month: string; dailyAnalyses: number; monthlyAnalyses: number };
+const aiUsage = readRecord<AiUsageWindow>('ai.usage', {
+  day: new Date().toISOString().slice(0, 10),
+  month: new Date().toISOString().slice(0, 7),
+  dailyAnalyses: 0,
+  monthlyAnalyses: 0,
+});
+const aiDailyLimit = Number.parseInt(process.env.WAFBOT_AI_DAILY_LIMIT || '100', 10);
+const aiMonthlyLimit = Number.parseInt(process.env.WAFBOT_AI_MONTHLY_LIMIT || '1000', 10);
+
+function aiUsageSnapshot() {
+  const day = new Date().toISOString().slice(0, 10);
+  const month = day.slice(0, 7);
+  return {
+    day,
+    month,
+    dailyAnalyses: aiUsage.day === day ? aiUsage.dailyAnalyses : 0,
+    monthlyAnalyses: aiUsage.month === month ? aiUsage.monthlyAnalyses : 0,
+    dailyLimit: Number.isFinite(aiDailyLimit) && aiDailyLimit > 0 ? aiDailyLimit : null,
+    monthlyLimit: Number.isFinite(aiMonthlyLimit) && aiMonthlyLimit > 0 ? aiMonthlyLimit : null,
+  };
+}
+
+async function reserveAiAnalysis(): Promise<void> {
+  if (!isAiSelectionConfigured(selectedAi)) {
+    throw new Error('A chave API do fornecedor selecionado não está configurada no servidor.');
+  }
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = now.toISOString().slice(0, 7);
+  if (aiUsage.day !== day) {
+    aiUsage.day = day;
+    aiUsage.dailyAnalyses = 0;
+  }
+  if (aiUsage.month !== month) {
+    aiUsage.month = month;
+    aiUsage.monthlyAnalyses = 0;
+  }
+  if ((aiDailyLimit > 0 && aiUsage.dailyAnalyses >= aiDailyLimit) ||
+      (aiMonthlyLimit > 0 && aiUsage.monthlyAnalyses >= aiMonthlyLimit)) {
+    throw new Error('Limite diário ou mensal de análises IA atingido; a tentativa foi bloqueada antes da chamada ao fornecedor.');
+  }
+  aiUsage.dailyAnalyses += 1;
+  aiUsage.monthlyAnalyses += 1;
+  await writeRecord('ai.usage', aiUsage);
+}
+
+let productionStateInitialized = false;
+
+function persistedConfig(config: WafConfig): Partial<WafConfig> {
+  const { internalSecretToken: _internalSecretToken, snmpCommunity: _snmpCommunity, ...safeConfig } = config;
+  return safeConfig;
+}
+
+function simulationTelemetryState(): WafTelemetryState {
+  return {
+    ...engine.getState(),
+    runtime: {
+      mode: 'simulation',
+      source: 'node-simulation',
+      observedAt: new Date().toISOString(),
+    },
+  };
+}
+
+async function getWafTelemetryState(): Promise<WafTelemetryState> {
+  const state = engine.getState();
+  if (!isProductionEngineRequired()) {
+    return simulationTelemetryState();
+  }
+
+  if (!productionStateInitialized) {
+    const initialProduction = await fetchProductionState();
+    if (persistedWafConfigRecord) {
+      await applyProductionConfig(persistedWafConfig);
+    } else {
+      engine.updateConfig(initialProduction.config);
+    }
+    if (persistedDynamicRulesRecord) {
+      await applyProductionRules(persistedDynamicRules);
+    } else {
+      for (const rule of initialProduction.dynamic_rules) engine.upsertDynamicRule(rule);
+    }
+    productionStateInitialized = true;
+  }
+  const production = await fetchProductionState();
+  const config = { ...state.config, ...production.config } as WafConfig;
+  config.shadowMode = production.shadow_mode;
+  const observedAt = production.observed_at || new Date().toISOString();
+  const bans = production.bans.map((ban) => ({
+    ip: ban.ip,
+    reason: 'Bloqueio confirmado no motor Python/Redis',
+    score: 0,
+    bannedAt: observedAt,
+    expiresAt: new Date(Date.parse(observedAt) + ban.remaining_seconds * 1000).toISOString(),
+    remainingSeconds: ban.remaining_seconds,
+    pfsenseAlias: config.pfsenseAlias,
+    apiVersion: config.pfsenseApiVersion,
+  }));
+  return {
+    ...state,
+    config,
+    stats: production.stats,
+    events: [],
+    traps: [],
+    bans,
+    dynamicRules: production.dynamic_rules,
+    runtime: {
+      mode: 'production',
+      source: 'python-redis',
+      observedAt,
+      redisConnected: true,
+      resources: production.system,
+    },
+  };
+}
+
+async function persistWafState(action: string, details: unknown): Promise<void> {
+  await recordHistory('waf', action, details);
+}
+
+function isValidCidr(value: string): boolean {
+  const parts = value.split('/');
+  if (parts.length > 2 || isIP(parts[0] ?? '') === 0) return false;
+  if (parts.length === 1) return true;
+  const version = isIP(parts[0] ?? '');
+  const prefix = Number(parts[1]);
+  return /^\d+$/.test(parts[1] ?? '') && prefix >= 0 && prefix <= (version === 4 ? 32 : 128);
+}
+
+const PRODUCTION_LIVE_CONFIG_FIELDS = new Set<keyof WafConfig>([
+  'blockThreshold',
+  'shadowMode',
+  'minWarmupSamples',
+  'banTtlSeconds',
+  'protectPrivateIps',
+  'allowlistCidrs',
+  'snmpEnabled',
+  'snmpHost',
+  'snmpPort',
+]);
+
+function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const source = input as Record<string, unknown>;
+  const safe = Object.fromEntries(
+    Object.entries(source).filter(([key]) =>
+      Object.hasOwn(DEFAULT_WAF_CONFIG, key) && key !== 'internalSecretToken' && key !== 'snmpCommunity'
+    )
+  ) as Partial<WafConfig>;
+  for (const [key, value] of Object.entries(safe)) {
+    const defaultValue = DEFAULT_WAF_CONFIG[key as keyof WafConfig];
+    if (typeof value !== typeof defaultValue) return null;
+    if (typeof value === 'number' && !Number.isFinite(value)) return null;
+  }
+  if (safe.blockThreshold !== undefined && (safe.blockThreshold < 0.4 || safe.blockThreshold > 0.98)) return null;
+  if (safe.minWarmupSamples !== undefined && (safe.minWarmupSamples < 0 || safe.minWarmupSamples > 5000)) return null;
+  if (safe.banTtlSeconds !== undefined && (safe.banTtlSeconds < 60 || safe.banTtlSeconds > 604800)) return null;
+  if (safe.snmpPort !== undefined && (safe.snmpPort < 1 || safe.snmpPort > 65535)) return null;
+  for (const key of ['natPort1', 'natPort2', 'iis1Port', 'iis2Port'] as const) {
+    const value = safe[key];
+    if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 65535)) return null;
+  }
+  if (safe.nginxRateLimitRps !== undefined && (safe.nginxRateLimitRps < 1 || safe.nginxRateLimitRps > 100000)) return null;
+  if (safe.nginxMaxBodyMb !== undefined && (safe.nginxMaxBodyMb < 1 || safe.nginxMaxBodyMb > 1024)) return null;
+  for (const key of ['wafLxcIp', 'wafVip1', 'wafVip2', 'wanIp1', 'wanIp2', 'iisIp', 'iis2Ip'] as const) {
+    const value = safe[key];
+    if (value !== undefined && isIP(value) === 0) return null;
+  }
+  if (safe.adminLanCidr !== undefined && !isValidCidr(safe.adminLanCidr)) return null;
+  if (safe.iis1Protocol !== undefined && !['http', 'https'].includes(safe.iis1Protocol)) return null;
+  if (safe.iis2Protocol !== undefined && !['http', 'https'].includes(safe.iis2Protocol)) return null;
+  if (safe.pfsenseApiVersion !== undefined && !['v1', 'v2'].includes(safe.pfsenseApiVersion)) return null;
+  if (safe.allowlistCidrs !== undefined && (!Array.isArray(safe.allowlistCidrs) || safe.allowlistCidrs.some((cidr) =>
+    typeof cidr !== 'string' || !isValidCidr(cidr)
+  ))) return null;
+  return safe;
+}
+
+function redactWafSecrets(state: WafTelemetryState): WafTelemetryState {
+  return {
+    ...state,
+    config: { ...state.config, internalSecretToken: '', snmpCommunity: '' },
+  };
+}
+
 async function syncCveCatalog() {
   const feed = await fetchLiveCveFeeds();
   const existingMap = new Map(cveMonitorState.items.map((item) => [item.id, item]));
@@ -161,6 +382,17 @@ async function syncCveCatalog() {
   cveMonitorState.lastSync = new Date().toISOString();
   cveMonitorState.sourcesOk = feed.sourcesOk;
   cveMonitorState.errors = feed.errors;
+  await writeRecord('cve.items', cveMonitorState.items);
+  await writeRecord('cve.sync', {
+    lastSync: cveMonitorState.lastSync,
+    sourcesOk: cveMonitorState.sourcesOk,
+    errors: cveMonitorState.errors,
+  });
+  await recordHistory('cve', 'feed_sync', {
+    count: feed.items.length,
+    sourcesOk: feed.sourcesOk,
+    errors: feed.errors,
+  });
 }
 
 setInterval(() => {
@@ -170,6 +402,7 @@ setInterval(() => {
       await syncCveCatalog();
       const firstUnanalyzed = cveMonitorState.items.find((i) => i.coverageStatus === 'UNANALYZED');
       if (firstUnanalyzed && isAiSelectionConfigured(selectedAi)) {
+        await reserveAiAnalysis();
         const { analyzedCve, appliedRule } = await analyzeCveAndSynthesizePatch({
           cve: firstUnanalyzed,
           activeRules: engine.getActiveRuleIds(),
@@ -180,8 +413,17 @@ setInterval(() => {
           i.id === analyzedCve.id ? analyzedCve : i
         );
         if (appliedRule) {
+          const updatedRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== appliedRule.ruleId);
+          updatedRules.unshift(appliedRule);
+          if (isProductionEngineRequired()) await applyProductionRules(updatedRules);
           engine.upsertDynamicRule(appliedRule);
+          await writeRecord('waf.dynamic_rules', engine.getDynamicRules());
+          await recordHistory('cve', 'automatic_rule_applied', {
+            cveId: appliedRule.cveId,
+            ruleId: appliedRule.ruleId,
+          });
         }
+        await writeRecord('cve.items', cveMonitorState.items);
       }
     } catch (err) {
       console.error('[CVE Auto-Monitor]', err);
@@ -384,8 +626,92 @@ async function startServer() {
     res.json({ ok: true, service: 'wafbot-engine' });
   });
 
-  app.get('/api/waf/state', (_req, res) => {
-    res.json(engine.getState());
+  app.get('/api/waf/state', async (_req, res) => {
+    try {
+      res.json(redactWafSecrets(await getWafTelemetryState()));
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Motor de produção indisponível.',
+        runtime: { mode: 'production', source: 'python-redis', observedAt: new Date().toISOString() },
+      });
+    }
+  });
+
+  app.get('/api/waf/metrics', async (req, res) => {
+    const days = Number(req.query.days ?? 1);
+    if (![1, 7, 30].includes(days)) {
+      res.status(400).json({ error: 'O intervalo deve ser 1, 7 ou 30 dias.' });
+      return;
+    }
+    if (!isProductionEngineRequired()) {
+      res.json({
+        source: 'node-simulation',
+        observedAt: new Date().toISOString(),
+        rangeDays: days,
+        bucketSeconds: 300,
+        points: [],
+        domains: [],
+      });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(await fetchProductionMetrics(days));
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Métricas de produção indisponíveis.',
+        source: 'python-redis',
+      });
+    }
+  });
+
+  app.get('/api/system/integrations', async (_req, res) => {
+    const unitStatus = (unit: string): string => {
+      try {
+        return execFileSync('systemctl', ['is-active', unit], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 3000,
+        }).trim();
+      } catch {
+        return 'inactive';
+      }
+    };
+
+    let engineIntegrations = {
+      engine: isProductionEngineRequired() ? 'unavailable' : 'simulation',
+      redis: isProductionEngineRequired() ? 'unknown' : 'not_applicable',
+      pfsense: isProductionEngineRequired() ? 'unknown' : 'not_applicable',
+      dynamicRules: { configured: false, lastSuccessAt: null as string | null, error: null as string | null },
+    };
+    if (isProductionEngineRequired()) {
+      try {
+        engineIntegrations = await fetchProductionIntegrations();
+      } catch {
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      observedAt: new Date().toISOString(),
+      services: {
+        engine: engineIntegrations.engine,
+        redis: engineIntegrations.redis,
+        openresty: isProductionEngineRequired() ? unitStatus('openresty') : 'not_applicable',
+        pfsense: engineIntegrations.pfsense,
+        dynamicRules: engineIntegrations.dynamicRules,
+        cveFeeds: {
+          cisa: cveMonitorState.sourcesOk.cisa,
+          nvd: cveMonitorState.sourcesOk.nvd,
+          lastSync: cveMonitorState.lastSync,
+        },
+        ai: {
+          selected: selectedAi,
+          configuredProviders: getAiProvidersWithKeys().map(({ id, label }) => ({ id, label })),
+          usage: aiUsageSnapshot(),
+        },
+      },
+    });
   });
 
   app.post('/api/waf/analyze', (req, res) => {
@@ -413,7 +739,7 @@ async function startServer() {
 
     res.json({
       result,
-      state: engine.getState(),
+      state: redactWafSecrets(simulationTelemetryState()),
     });
   });
 
@@ -465,7 +791,7 @@ async function startServer() {
     const results = suite.map((item) => engine.inspectAndLearn(item));
     res.json({
       results,
-      state: engine.getState(),
+      state: redactWafSecrets(simulationTelemetryState()),
     });
   });
 
@@ -488,32 +814,90 @@ async function startServer() {
         statusCode: 200,
       });
     }
-    res.json({ state: engine.getState() });
+    res.json({ state: redactWafSecrets(simulationTelemetryState()) });
   });
 
-  app.post('/api/waf/config', (req, res) => {
-    const partial = (req.body ?? {}) as Partial<WafConfig>;
-    const updated = engine.updateConfig(partial);
-    res.json({
-      config: updated,
-      state: engine.getState(),
-    });
+  app.post('/api/waf/config', async (req, res) => {
+    const partial = sanitizeConfigPatch(req.body);
+    if (!partial) {
+      res.status(400).json({ error: 'Configuração inválida; verifique tipos, limites e redes CIDR.' });
+      return;
+    }
+    if (isProductionEngineRequired()) {
+      const unsupportedFields = Object.keys(partial).filter(
+        (field) => !PRODUCTION_LIVE_CONFIG_FIELDS.has(field as keyof WafConfig)
+      );
+      if (unsupportedFields.length > 0) {
+        res.status(409).json({
+          error: `Campos de topologia (${unsupportedFields.join(', ')}) não são aplicados em tempo real. Atualize a configuração do OpenResty e reinicie os serviços antes de confirmar esta alteração.`,
+        });
+        return;
+      }
+    }
+    const currentConfig = engine.getState().config;
+    const updatedConfig = { ...currentConfig, ...partial };
+    try {
+      if (isProductionEngineRequired()) {
+        await applyProductionConfig(partial);
+      }
+      await writeRecord('waf.config', persistedConfig(updatedConfig));
+      engine.updateConfig(partial);
+      productionStateInitialized = productionStateInitialized || isProductionEngineRequired();
+      await persistWafState('config_updated', { fields: Object.keys(partial) });
+      res.json({
+        config: { ...updatedConfig, internalSecretToken: '', snmpCommunity: '' },
+        state: redactWafSecrets(await getWafTelemetryState()),
+      });
+    } catch (err) {
+      if (isProductionEngineRequired()) {
+        try {
+          await applyProductionConfig(persistedConfig(currentConfig));
+        } catch {
+          productionStateInitialized = false;
+        }
+      }
+      res.status(503).json({ error: err instanceof Error ? err.message : 'Não foi possível aplicar a configuração.' });
+    }
   });
 
-  app.post('/api/waf/unban', (req, res) => {
+  app.post('/api/waf/unban', async (req, res) => {
     const ip = typeof req.body?.ip === 'string' ? req.body.ip.trim() : '';
-    const allowlist = Boolean(req.body?.allowlist);
+    const allowlist = req.body?.allowlist === true;
     if (!ip || !/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$/.test(ip)) {
       res.status(400).json({ error: 'Indique um endereço IP válido (ex: 85.240.10.5).' });
       return;
     }
-    const result = engine.unbanIp(ip, allowlist);
-    res.json({ ...result, ip, state: engine.getState() });
+    try {
+      let result: { removed: boolean; allowlisted: boolean };
+      if (isProductionEngineRequired()) {
+        const response = await unbanProductionIp(ip, allowlist);
+        if (response.unbanned !== ip || !response.firewall_synced || (allowlist && !response.allowlisted)) {
+          throw new Error('O motor ou pfSense não confirmou o desbloqueio solicitado.');
+        }
+        result = { removed: response.removed, allowlisted: response.allowlisted };
+        if (allowlist) {
+          const config = engine.getState().config;
+          const cidr = `${ip}/${ip.includes(':') ? 128 : 32}`;
+          const allowlistCidrs = Array.from(new Set([...config.allowlistCidrs, cidr]));
+          await writeRecord('waf.config', persistedConfig({ ...config, allowlistCidrs }));
+          engine.updateConfig({ allowlistCidrs });
+        }
+      } else {
+        result = engine.unbanIp(ip, allowlist);
+        if (allowlist) {
+          await writeRecord('waf.config', persistedConfig(engine.getState().config));
+        }
+      }
+      await persistWafState('ip_unblocked', { ip, allowlist, confirmed: true });
+      res.json({ ...result, ip, state: redactWafSecrets(await getWafTelemetryState()) });
+    } catch (err) {
+      res.status(503).json({ error: err instanceof Error ? err.message : 'Falha no desbloqueio; nenhuma confirmação foi emitida.' });
+    }
   });
 
   app.post('/api/waf/reset', (_req, res) => {
     engine.reset();
-    res.json({ state: engine.getState() });
+    res.json({ state: redactWafSecrets(simulationTelemetryState()) });
   });
 
   app.get('/api/waf/rules.json', (_req, res) => {
@@ -523,7 +907,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/waf/rules/apply', (req, res) => {
+  app.post('/api/waf/rules/apply', async (req, res) => {
     const rule = req.body?.rule as DynamicPatchRule | undefined;
     if (!rule || !rule.pattern || !rule.cveId) {
       res.status(400).json({ error: 'Regra virtual patch inválida.' });
@@ -548,27 +932,49 @@ async function startServer() {
       regressionPassed: sandbox.regressionPassed,
       attackCaught: sandbox.attackCaught,
     };
+    const updatedRules = engine.getDynamicRules().filter((item) => item.ruleId !== saved.ruleId);
+    updatedRules.unshift(saved);
+    try {
+      if (isProductionEngineRequired()) await applyProductionRules(updatedRules);
+      await writeRecord('waf.dynamic_rules', updatedRules);
+    } catch (err) {
+      res.status(503).json({ error: err instanceof Error ? err.message : 'Motor de produção não confirmou a regra.' });
+      return;
+    }
     engine.upsertDynamicRule(saved);
     cveMonitorState.items = cveMonitorState.items.map((item) =>
       item.id === saved.cveId
         ? { ...item, coverageStatus: 'PATCH_APPLIED', proposedRule: saved }
         : item
     );
+    await writeRecord('cve.items', cveMonitorState.items);
+    await persistWafState('dynamic_rule_applied', { cveId: saved.cveId, ruleId: saved.ruleId });
     res.json({
       rule: saved,
-      state: engine.getState(),
+      state: redactWafSecrets(await getWafTelemetryState()),
       cveState: cveMonitorState,
     });
   });
 
-  app.post('/api/waf/rules/toggle', (req, res) => {
+  app.post('/api/waf/rules/toggle', async (req, res) => {
     const ruleId = typeof req.body?.ruleId === 'string' ? req.body.ruleId : '';
-    const enabled = Boolean(req.body?.enabled);
-    const updated = engine.toggleDynamicRule(ruleId, enabled);
-    if (!updated) {
+    const enabled = req.body?.enabled === true;
+    const current = engine.getDynamicRules().find((rule) => rule.ruleId === ruleId);
+    if (!current) {
       res.status(404).json({ error: 'Regra não encontrada.' });
       return;
     }
+    const prospectiveRules = engine.getDynamicRules().map((rule) =>
+      rule.ruleId === ruleId ? { ...rule, enabled } : rule
+    );
+    try {
+      if (isProductionEngineRequired()) await applyProductionRules(prospectiveRules);
+      await writeRecord('waf.dynamic_rules', prospectiveRules);
+    } catch (err) {
+      res.status(503).json({ error: err instanceof Error ? err.message : 'Motor de produção não confirmou a alteração.' });
+      return;
+    }
+    const updated = engine.toggleDynamicRule(ruleId, enabled)!;
     cveMonitorState.items = cveMonitorState.items.map((item) =>
       item.id === updated.cveId
         ? {
@@ -578,18 +984,34 @@ async function startServer() {
           }
         : item
     );
-    res.json({ state: engine.getState(), cveState: cveMonitorState });
+    await writeRecord('cve.items', cveMonitorState.items);
+    await persistWafState('dynamic_rule_toggled', { ruleId, enabled });
+    res.json({ state: redactWafSecrets(await getWafTelemetryState()), cveState: cveMonitorState });
   });
 
-  app.post('/api/waf/rules/delete', (req, res) => {
+  app.post('/api/waf/rules/delete', async (req, res) => {
     const ruleId = typeof req.body?.ruleId === 'string' ? req.body.ruleId : '';
+    const existing = engine.getDynamicRules().find((rule) => rule.ruleId === ruleId);
+    if (!existing) {
+      res.status(404).json({ error: 'Regra não encontrada.' });
+      return;
+    }
+    const prospectiveRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== ruleId);
+    try {
+      if (isProductionEngineRequired()) await applyProductionRules(prospectiveRules);
+      await writeRecord('waf.dynamic_rules', prospectiveRules);
+    } catch (err) {
+      res.status(503).json({ error: err instanceof Error ? err.message : 'Motor de produção não confirmou a remoção.' });
+      return;
+    }
     const removed = engine.removeDynamicRule(ruleId);
-    res.json({ removed, state: engine.getState() });
+    await persistWafState('dynamic_rule_deleted', { ruleId });
+    res.json({ removed, state: redactWafSecrets(await getWafTelemetryState()) });
   });
 
   app.get('/api/ai/config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ selection: selectedAi, providers: getAiProvidersWithKeys() });
+    res.json({ selection: selectedAi, providers: getAiProvidersWithKeys(), usage: aiUsageSnapshot() });
   });
 
   app.post('/api/ai/config', (req, res) => {
@@ -606,7 +1028,7 @@ async function startServer() {
       saveAiSelection(req.body);
       selectedAi = { provider: req.body.provider, model: req.body.model };
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ selection: selectedAi, providers: getAiProvidersWithKeys() });
+      res.json({ selection: selectedAi, providers: getAiProvidersWithKeys(), usage: aiUsageSnapshot() });
     } catch {
       res.status(500).json({ error: 'Não foi possível guardar a configuração do fornecedor de IA.' });
     }
@@ -616,20 +1038,32 @@ async function startServer() {
     res.json(cveMonitorState);
   });
 
-  app.post('/api/cve/config', (req, res) => {
+  app.post('/api/cve/config', async (req, res) => {
     if (typeof req.body?.autoMonitorEnabled === 'boolean') {
       cveMonitorState.autoMonitorEnabled = req.body.autoMonitorEnabled;
     }
     if (typeof req.body?.autoApplyPatches === 'boolean') {
       cveMonitorState.autoApplyPatches = req.body.autoApplyPatches;
     }
-    res.json(cveMonitorState);
+    try {
+      await writeRecord('cve.config', {
+        autoMonitorEnabled: cveMonitorState.autoMonitorEnabled,
+        autoApplyPatches: cveMonitorState.autoApplyPatches,
+      });
+      await persistWafState('cve_config_updated', {
+        autoMonitorEnabled: cveMonitorState.autoMonitorEnabled,
+        autoApplyPatches: cveMonitorState.autoApplyPatches,
+      });
+      res.json(cveMonitorState);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Falha ao guardar configuração CVE.' });
+    }
   });
 
   app.post('/api/cve/sync', async (_req, res) => {
     try {
       await syncCveCatalog();
-      res.json({ cveState: cveMonitorState, state: engine.getState() });
+      res.json({ cveState: cveMonitorState, state: redactWafSecrets(simulationTelemetryState()) });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Falha ao sincronizar feeds CVE.',
@@ -650,6 +1084,7 @@ async function startServer() {
         target = await lookupSingleCve(cveIdRaw);
       }
 
+      await reserveAiAnalysis();
       const { analyzedCve, appliedRule } = await analyzeCveAndSynthesizePatch({
         cve: target,
         activeRules: engine.getActiveRuleIds(),
@@ -658,6 +1093,10 @@ async function startServer() {
       });
 
       if (appliedRule) {
+        const prospectiveRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== appliedRule.ruleId);
+        prospectiveRules.unshift(appliedRule);
+        if (isProductionEngineRequired()) await applyProductionRules(prospectiveRules);
+        await writeRecord('waf.dynamic_rules', prospectiveRules);
         engine.upsertDynamicRule(appliedRule);
       }
 
@@ -665,12 +1104,19 @@ async function startServer() {
       cveMonitorState.items = exists
         ? cveMonitorState.items.map((i) => (i.id === analyzedCve.id ? analyzedCve : i))
         : [analyzedCve, ...cveMonitorState.items];
+      await writeRecord('cve.items', cveMonitorState.items);
+      await recordHistory('cve', 'manual_analysis', {
+        cveId: analyzedCve.id,
+        provider: selectedAi.provider,
+        model: selectedAi.model,
+        ruleApplied: Boolean(appliedRule),
+      });
 
       res.json({
         analyzedCve,
         appliedRule: appliedRule ?? null,
         cveState: cveMonitorState,
-        state: engine.getState(),
+        state: redactWafSecrets(await getWafTelemetryState()),
       });
     } catch (err) {
       res.status(500).json({

@@ -25,13 +25,17 @@ export function AccessControlView({
     e.preventDefault();
     const cleaned = manualUnbanIp.trim();
     if (!cleaned) return;
-    await onUnbanIp(cleaned, alsoAllowlist);
-    setFeedback(
-      alsoAllowlist
-        ? `IP ${cleaned} desbloqueado e adicionado à Allowlist permanente.`
-        : `IP ${cleaned} removido da blocklist e contadores limpos.`
-    );
-    setManualUnbanIp('');
+    try {
+      await onUnbanIp(cleaned, alsoAllowlist);
+      setFeedback(
+        alsoAllowlist
+          ? `IP ${cleaned} desbloqueado e adicionado à Allowlist permanente.`
+          : `IP ${cleaned} removido da blocklist e contadores limpos.`
+      );
+      setManualUnbanIp('');
+    } catch {
+      setFeedback(null);
+    }
   };
 
   const handleAddCidr = async (e: React.FormEvent) => {
@@ -136,7 +140,7 @@ export function AccessControlView({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => onUnbanIp(ban.ip, false)}
+                      onClick={() => void onUnbanIp(ban.ip, false).catch(() => undefined)}
                       disabled={busy}
                       className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
                     >
@@ -144,7 +148,7 @@ export function AccessControlView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onUnbanIp(ban.ip, true)}
+                      onClick={() => void onUnbanIp(ban.ip, true).catch(() => undefined)}
                       disabled={busy}
                       className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-50 dark:border-slate-700 dark:text-sky-400 dark:hover:bg-slate-800 whitespace-nowrap"
                     >

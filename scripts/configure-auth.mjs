@@ -56,7 +56,21 @@ const salt = randomBytes(16);
 const hash = scryptSync(password, salt, 64).toString('base64url');
 const passwordHash = `scrypt:${salt.toString('base64url')}:${hash}`;
 const sessionSecret = randomBytes(48).toString('base64url');
+const authVariableNames = new Set([
+  'WAFBOT_ADMIN_USERNAME',
+  'WAFBOT_ADMIN_PASSWORD_HASH',
+  'WAFBOT_SESSION_SECRET',
+]);
+const existingContents = fs.existsSync(resolvedPath) ? fs.readFileSync(resolvedPath, 'utf8') : '';
+const preservedLines = existingContents
+  .split(/\r?\n/)
+  .filter((line) => {
+    const assignment = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+    return !assignment || !authVariableNames.has(assignment[1]);
+  });
+while (preservedLines.length > 0 && preservedLines.at(-1) === '') preservedLines.pop();
 const contents = [
+  ...preservedLines,
   `WAFBOT_ADMIN_USERNAME=${JSON.stringify(username)}`,
   `WAFBOT_ADMIN_PASSWORD_HASH=${JSON.stringify(passwordHash)}`,
   `WAFBOT_SESSION_SECRET=${JSON.stringify(sessionSecret)}`,

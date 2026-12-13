@@ -2,6 +2,7 @@ node_modules/
 build/
 dist/
 coverage/
+.wafbot-data/
 .DS_Store
 *.log
 .env*

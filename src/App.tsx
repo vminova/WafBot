@@ -165,7 +165,7 @@ export default function App() {
     return () => window.removeEventListener('wafbot:session-expired', handleSessionExpired);
   }, []);
 
-  const runAction = async (url: string, body?: unknown) => {
+  const runAction = async (url: string, body?: unknown, propagateError = false) => {
     setBusy(true);
     try {
       const res = await apiFetch(url, {
@@ -173,8 +173,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as { state?: WafTelemetryState };
+      const data = (await res.json().catch(() => ({}))) as { state?: WafTelemetryState; error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.state) {
         setState(data.state);
       } else {
@@ -183,6 +183,7 @@ export default function App() {
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro na operação');
+      if (propagateError) throw err;
     } finally {
       setBusy(false);
     }
@@ -231,7 +232,7 @@ export default function App() {
   };
 
   const handleUnbanIp = async (ip: string, allowlist = false) => {
-    await runAction('/api/waf/unban', { ip, allowlist });
+    await runAction('/api/waf/unban', { ip, allowlist }, true);
   };
 
   const handleSyncCveFeeds = async () => {
