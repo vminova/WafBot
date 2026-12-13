@@ -26,6 +26,7 @@ interface MetricsSnapshot {
     blocked: number;
   }>;
   domains: Array<{ domain: string; requests: number }>;
+  servers?: Record<'iis1' | 'iis2', { requests: number; allowed: number; shadow: number; blocked: number }>;
 }
 
 interface IntegrationSnapshot {
@@ -80,6 +81,14 @@ export function OverviewView({
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
   const [metricsError, setMetricsError] = useState<string | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationSnapshot | null>(null);
+  const [eventDecisionFilter, setEventDecisionFilter] = useState('ALL');
+  const [eventSearch, setEventSearch] = useState('');
+  const filteredEvents = events.filter((event) => {
+    const decisionMatches = eventDecisionFilter === 'ALL' || event.decision === eventDecisionFilter;
+    const search = eventSearch.trim().toLowerCase();
+    const searchMatches = !search || `${event.ip} ${event.url} ${event.reason}`.toLowerCase().includes(search);
+    return decisionMatches && searchMatches;
+  });
 
   const handleQuickUnban = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -408,6 +417,17 @@ export function OverviewView({
                   </div>
                 )) : <span className="text-slate-500 dark:text-slate-400">Sem tráfego registado</span>}
               </div>
+              {metrics.servers && (
+                <div className="border-t border-slate-100 pt-2 dark:border-slate-800">
+                  <div className="mb-2 font-medium text-slate-700 dark:text-slate-200">Tráfego por servidor IIS</div>
+                  {Object.entries(metrics.servers).map(([server, counts]) => (
+                    <div key={server} className="flex justify-between gap-2 py-1 text-slate-500 dark:text-slate-400">
+                      <span>{server === 'iis1' ? 'IIS 1' : 'IIS 2'} · {counts.blocked} bloqueados</span>
+                      <span className="tabular-nums">{counts.requests} pedidos</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -451,18 +471,32 @@ export function OverviewView({
             </div>
           </div>
 
-          {events.length === 0 ? (
-            <div className="p-8 text-center">
-              <p className="text-sm text-slate-600 dark:text-slate-400">
-                Ainda não existem pedidos registados nesta sessão.
-              </p>
-              <button
-                type="button"
-                onClick={onRunSuite}
-                className="mt-3 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white dark:bg-sky-600"
-              >
-                Executar Suite de Ataques
-              </button>
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-6 py-3 dark:border-slate-800">
+            <input
+              aria-label="Pesquisar eventos por IP, URL ou razão"
+              value={eventSearch}
+              onChange={(event) => setEventSearch(event.target.value)}
+              placeholder="Pesquisar IP, URL ou razão"
+              className="min-w-48 flex-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+            <select
+              aria-label="Filtrar eventos por decisão"
+              value={eventDecisionFilter}
+              onChange={(event) => setEventDecisionFilter(event.target.value)}
+              className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="ALL">Todas as decisões</option>
+              <option value="BLOCK">Bloqueados</option>
+              <option value="SHADOW_ALERT">Shadow</option>
+              <option value="ALLOWLISTED">Allowlist</option>
+              <option value="ALLOW">Permitidos</option>
+            </select>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">{filteredEvents.length} eventos</span>
+          </div>
+
+          {filteredEvents.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-600 dark:text-slate-400">
+              {events.length === 0 ? 'Ainda não há inspeções registadas pelo motor.' : 'Nenhum evento corresponde aos filtros.'}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -476,7 +510,7 @@ export function OverviewView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  {events.slice(0, 8).map((ev) => {
+                  {filteredEvents.slice(0, 25).map((ev) => {
                     const status = decisionLabel(ev.decision);
                     return (
                       <tr key={ev.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">

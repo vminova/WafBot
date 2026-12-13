@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { parse } from 'dotenv';
 import path from 'node:path';
 import fs from 'node:fs';
 import { isIP } from 'node:net';
@@ -9,7 +10,8 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { DEFAULT_WAF_CONFIG, WafbotEngine, validateRuleAgainstSandbox } from './src/lib/wafEngine.ts';
-import { readRecord, recordHistory, writeRecord } from './src/lib/persistence.ts';
+import { generateWafbotBundle } from './src/lib/bundleGenerator.ts';
+import { readRecord, recordHistory, writeRecord, deleteRecord } from './src/lib/persistence.ts';
 import {
   applyProductionConfig,
   applyProductionRules,
@@ -17,6 +19,7 @@ import {
   fetchProductionIntegrations,
   fetchProductionMetrics,
   isProductionEngineRequired,
+  isInternalEngineSecret,
   unbanProductionIp,
 } from './src/lib/productionEngine.ts';
 import {
@@ -48,7 +51,21 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const persistedWafConfigRecord = readRecord<Partial<WafConfig> | null>('waf.config', null);
-const persistedWafConfig = persistedWafConfigRecord ?? {};
+function loadExportedWafConfig(): Partial<WafConfig> {
+  try {
+    const exportedPath = path.join(process.env.WAFBOT_WAF_DIR || '/opt/wafbot', 'wafbot.config.json');
+    const parsedConfig = JSON.parse(fs.readFileSync(exportedPath, 'utf8')) as unknown;
+    if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) return {};
+    return Object.fromEntries(
+      Object.entries(parsedConfig as Record<string, unknown>).filter(([key]) =>
+        Object.hasOwn(DEFAULT_WAF_CONFIG, key) && key !== 'internalSecretToken' && key !== 'snmpCommunity'
+      )
+    ) as Partial<WafConfig>;
+  } catch {
+    return {};
+  }
+}
+const persistedWafConfig = persistedWafConfigRecord ?? loadExportedWafConfig();
 const engine = new WafbotEngine({ ...DEFAULT_WAF_CONFIG, ...persistedWafConfig });
 const persistedDynamicRulesRecord = readRecord<DynamicPatchRule[] | null>('waf.dynamic_rules', null);
 const persistedDynamicRules = persistedDynamicRulesRecord ?? [];
@@ -62,70 +79,30 @@ const cveMonitorState: {
   sourcesOk: { cisa: boolean; nvd: boolean };
   errors: string[];
 } = {
-  items: [
-    {
-      id: 'CVE-2026-142748',
-      source: 'MANUAL',
-      title: 'NemesIIS — RCE na compilação dinâmica ASP.NET / IIS',
-      published: '2026-12-09',
-      severity: 'CRITICAL',
-      cvssScore: 9.8,
-      knownExploited: true,
-      description:
-        'Execução remota de código pré-autenticação no pipeline de compilação dinâmica do ASP.NET (.NET Framework 3.5, 4.6.2–4.8.1) sob Microsoft IIS.',
-      references: [
-        { title: 'NVD Detail', url: 'https://nvd.nist.gov/vuln/detail/CVE-2026-142748' },
-      ],
-      coverageStatus: 'UNANALYZED',
-      canMitigateAtWaf: true,
-    },
-    {
-      id: 'CVE-2026-145705',
-      source: 'MANUAL',
-      title: 'iis2bleed — Leak de memória HTTP.sys (HTTP/2 e HTTP/3)',
-      published: '2026-12-09',
-      severity: 'HIGH',
-      cvssScore: 7.5,
-      knownExploited: true,
-      description:
-        'Leitura fora dos limites no driver kernel Windows HTTP.sys através de frames HTTP/2 ou HTTP/3 e pedidos Range multipart, podendo expor machineKeys do web.config.',
-      references: [
-        { title: 'NVD Detail', url: 'https://nvd.nist.gov/vuln/detail/CVE-2026-145705' },
-      ],
-      coverageStatus: 'UNANALYZED',
-      canMitigateAtWaf: true,
-    },
-    {
-      id: 'CVE-2026-105519',
-      source: 'MANUAL',
-      title: 'IIS / ASP.NET Forms Auth — Bypass por equivalência de caminho',
-      published: '2026-12-08',
-      severity: 'HIGH',
-      cvssScore: 8.1,
-      knownExploited: true,
-      description:
-        'Bypass de restrições de acesso e autenticação Forms devido a discrepâncias de normalização de caminhos entre o IIS e o ASP.NET.',
-      references: [
-        { title: 'NVD Detail', url: 'https://nvd.nist.gov/vuln/detail/CVE-2026-105519' },
-      ],
-      coverageStatus: 'UNANALYZED',
-      canMitigateAtWaf: true,
-    },
-  ],
+  items: [],
   autoMonitorEnabled: false,
-  autoApplyPatches: true,
+  autoApplyPatches: false,
   lastSync: null,
   sourcesOk: { cisa: false, nvd: false },
   errors: [],
 };
 
+const DEMONSTRATION_CVE_IDS = new Set(['CVE-2026-142748', 'CVE-2026-145705', 'CVE-2026-105519']);
 const savedCveItems = readRecord<CveAdvisoryItem[]>('cve.items', []);
-if (savedCveItems.length > 0) cveMonitorState.items = savedCveItems;
-const savedCveConfig = readRecord<Pick<typeof cveMonitorState, 'autoMonitorEnabled' | 'autoApplyPatches'>>(
+cveMonitorState.items = savedCveItems.filter((item) => !DEMONSTRATION_CVE_IDS.has(item.id));
+const savedCveConfig = readRecord<Pick<typeof cveMonitorState, 'autoMonitorEnabled' | 'autoApplyPatches'> & { schemaVersion?: number }>(
   'cve.config',
-  { autoMonitorEnabled: false, autoApplyPatches: true }
+  { autoMonitorEnabled: false, autoApplyPatches: false, schemaVersion: 2 }
 );
-Object.assign(cveMonitorState, savedCveConfig);
+cveMonitorState.autoMonitorEnabled = savedCveConfig.autoMonitorEnabled === true;
+cveMonitorState.autoApplyPatches = savedCveConfig.schemaVersion === 2 && savedCveConfig.autoApplyPatches === true;
+if (savedCveConfig.schemaVersion !== 2) {
+  void writeRecord('cve.config', {
+    autoMonitorEnabled: cveMonitorState.autoMonitorEnabled,
+    autoApplyPatches: false,
+    schemaVersion: 2,
+  }).catch((error) => console.error('[CVE Config Migration]', error));
+}
 const savedCveSync = readRecord<Pick<typeof cveMonitorState, 'lastSync' | 'sourcesOk' | 'errors'>>(
   'cve.sync',
   { lastSync: null, sourcesOk: { cisa: false, nvd: false }, errors: [] }
@@ -274,7 +251,7 @@ async function getWafTelemetryState(): Promise<WafTelemetryState> {
     ...state,
     config,
     stats: production.stats,
-    events: [],
+    events: production.events,
     traps: [],
     bans,
     dynamicRules: production.dynamic_rules,
@@ -286,6 +263,24 @@ async function getWafTelemetryState(): Promise<WafTelemetryState> {
       resources: production.system,
     },
   };
+}
+
+async function commitDynamicRules(nextRules: DynamicPatchRule[]): Promise<void> {
+  const previousRules = engine.getDynamicRules().map((rule) => ({ ...rule }));
+  if (isProductionEngineRequired()) await applyProductionRules(nextRules);
+  try {
+    await writeRecord('waf.dynamic_rules', nextRules);
+  } catch (error) {
+    if (isProductionEngineRequired()) {
+      try {
+        await applyProductionRules(previousRules);
+      } catch (rollbackError) {
+        console.error('[Dynamic Rules Rollback]', rollbackError);
+      }
+    }
+    throw error;
+  }
+  engine.replaceDynamicRules(nextRules);
 }
 
 async function persistWafState(action: string, details: unknown): Promise<void> {
@@ -300,6 +295,11 @@ function isValidCidr(value: string): boolean {
   const prefix = Number(parts[1]);
   return /^\d+$/.test(parts[1] ?? '') && prefix >= 0 && prefix <= (version === 4 ? 32 : 128);
 }
+
+const TOPOLOGY_CONFIG_FIELDS = new Set<keyof WafConfig>([
+  'wanIp1', 'wanIp2', 'wafVip1', 'wafVip2', 'iisIp', 'iis2Ip', 'iis1Port', 'iis2Port',
+  'iis1Protocol', 'iis2Protocol', 'natPort1', 'natPort2', 'wafLxcIp', 'adminLanCidr',
+]);
 
 const PRODUCTION_LIVE_CONFIG_FIELDS = new Set<keyof WafConfig>([
   'blockThreshold',
@@ -350,6 +350,108 @@ function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
   return safe;
 }
 
+function topologyOnly(config: Partial<WafConfig>): Partial<WafConfig> {
+  return Object.fromEntries(
+    Array.from(TOPOLOGY_CONFIG_FIELDS)
+      .filter((key) => config[key] !== undefined)
+      .map((key) => [key, config[key]])
+  ) as Partial<WafConfig>;
+}
+
+function writeFileAtomic(filePath: string, content: string, mode = 0o644): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o755 });
+  const temporaryPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(temporaryPath, content, { encoding: 'utf8', mode });
+  fs.renameSync(temporaryPath, filePath);
+}
+
+function restoreFile(filePath: string, content: string | null): void {
+  if (content === null) {
+    fs.rmSync(filePath, { force: true });
+    return;
+  }
+  writeFileAtomic(filePath, content);
+}
+
+function applyTopologyBundle(config: WafConfig): void {
+  const wafDir = process.env.WAFBOT_WAF_DIR || '/opt/wafbot';
+  const envPath = path.join(wafDir, '.env');
+  const environment = parse(fs.readFileSync(envPath, 'utf8'));
+  const internalSecret = environment.INTERNAL_SECRET || process.env.INTERNAL_SECRET || '';
+  if (Buffer.byteLength(internalSecret) < 32) {
+    throw new Error('INTERNAL_SECRET ausente ou inferior a 32 bytes; OpenResty não foi alterado.');
+  }
+
+  const bundleConfig = {
+    ...config,
+    internalSecretToken: internalSecret,
+    snmpCommunity: environment.SNMP_COMMUNITY || config.snmpCommunity,
+  };
+  const bundleFiles = generateWafbotBundle(bundleConfig, engine.getDynamicRules());
+  const nginxConfig = bundleFiles.find((file) => file.path === 'nginx/nginx.conf')?.content;
+  const wafLua = bundleFiles.find((file) => file.path === 'nginx/waf.lua')?.content;
+  if (!nginxConfig || !wafLua) throw new Error('Não foi possível gerar a configuração do OpenResty.');
+
+  const bundleConfigPath = path.join(wafDir, 'nginx/nginx.conf');
+  const wafLuaPath = path.join(wafDir, 'nginx/waf.lua');
+  const savedConfigPath = path.join(wafDir, 'wafbot.config.json');
+  const activeConfigPath = process.env.WAFBOT_OPENRESTY_CONFIG || '/usr/local/openresty/nginx/conf/nginx.conf';
+  const paths = [bundleConfigPath, wafLuaPath, activeConfigPath, savedConfigPath];
+  const previousContents = paths.map((filePath) => fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null);
+  const backupRoot = process.env.WAFBOT_BACKUP_DIR || '/var/backups/wafbot-updates';
+  const backupDirectory = path.join(backupRoot, `topology-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+  fs.mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
+  paths.forEach((filePath, index) => {
+    if (previousContents[index] !== null) {
+      fs.writeFileSync(path.join(backupDirectory, `${index}.conf`), previousContents[index]!, { mode: 0o600 });
+    }
+  });
+
+  try {
+    writeFileAtomic(bundleConfigPath, nginxConfig);
+    writeFileAtomic(wafLuaPath, wafLua);
+    writeFileAtomic(activeConfigPath, nginxConfig);
+    const { internalSecretToken: _internalSecretToken, snmpCommunity: _snmpCommunity, ...savedConfig } = bundleConfig;
+    writeFileAtomic(savedConfigPath, `${JSON.stringify(savedConfig, null, 2)}\n`, 0o600);
+    execFileSync('openresty', ['-t'], { stdio: 'pipe', timeout: 15_000 });
+    execFileSync('systemctl', ['reload', 'openresty'], { stdio: 'pipe', timeout: 15_000 });
+  } catch (error) {
+    paths.forEach((filePath, index) => restoreFile(filePath, previousContents[index]));
+    try {
+      execFileSync('systemctl', ['reload', 'openresty'], { stdio: 'pipe', timeout: 15_000 });
+    } catch {
+    }
+    throw new Error(`Aplicação da topologia falhou; configuração anterior restaurada. ${error instanceof Error ? error.message : ''}`);
+  }
+}
+
+async function commitTopologyConfig(nextConfig: WafConfig, action: string): Promise<WafTelemetryState> {
+  const currentConfig = engine.getState().config;
+  const safeCurrent = persistedConfig(currentConfig);
+  const safeNext = persistedConfig(nextConfig);
+  const production = isProductionEngineRequired();
+  if (production) applyTopologyBundle(nextConfig);
+  try {
+    await writeRecord('waf.topology.previous', safeCurrent);
+    await writeRecord('waf.config', safeNext);
+  } catch (error) {
+    if (production) {
+      try {
+        applyTopologyBundle(currentConfig);
+      } catch (rollbackError) {
+        console.error('[Topology Rollback]', rollbackError);
+      }
+    }
+    throw error;
+  }
+  engine.updateConfig(nextConfig);
+  productionStateInitialized = productionStateInitialized || production;
+  await persistWafState(action, { fields: Array.from(TOPOLOGY_CONFIG_FIELDS) }).catch((error) =>
+    console.error('[Topology History]', error)
+  );
+  return redactWafSecrets(await getWafTelemetryState());
+}
+
 function redactWafSecrets(state: WafTelemetryState): WafTelemetryState {
   return {
     ...state,
@@ -395,38 +497,67 @@ async function syncCveCatalog() {
   });
 }
 
+const cveRetryState = readRecord<Record<string, { failures: number; nextAttemptAt: string; error: string }>>('cve.retry', {});
+let cveMonitorRunning = false;
+
 setInterval(() => {
-  if (!cveMonitorState.autoMonitorEnabled) return;
+  if (!cveMonitorState.autoMonitorEnabled || cveMonitorRunning) return;
+  cveMonitorRunning = true;
   void (async () => {
+    let attemptedCveId: string | null = null;
+    let aiAttemptStarted = false;
     try {
       await syncCveCatalog();
-      const firstUnanalyzed = cveMonitorState.items.find((i) => i.coverageStatus === 'UNANALYZED');
-      if (firstUnanalyzed && isAiSelectionConfigured(selectedAi)) {
-        await reserveAiAnalysis();
-        const { analyzedCve, appliedRule } = await analyzeCveAndSynthesizePatch({
-          cve: firstUnanalyzed,
-          activeRules: engine.getActiveRuleIds(),
-          autoApply: cveMonitorState.autoApplyPatches,
-          selection: selectedAi,
+      const now = Date.now();
+      const firstUnanalyzed = cveMonitorState.items.find((item) => {
+        if (item.coverageStatus !== 'UNANALYZED') return false;
+        const retry = cveRetryState[item.id];
+        return !retry || Date.parse(retry.nextAttemptAt) <= now;
+      });
+      if (!firstUnanalyzed || !isAiSelectionConfigured(selectedAi)) return;
+      attemptedCveId = firstUnanalyzed.id;
+      await reserveAiAnalysis();
+      aiAttemptStarted = true;
+      const { analyzedCve, appliedRule } = await analyzeCveAndSynthesizePatch({
+        cve: firstUnanalyzed,
+        activeRules: engine.getActiveRuleIds(),
+        autoApply: cveMonitorState.autoApplyPatches,
+        selection: selectedAi,
+      });
+      cveMonitorState.items = cveMonitorState.items.map((item) =>
+        item.id === analyzedCve.id ? analyzedCve : item
+      );
+      if (appliedRule) {
+        const updatedRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== appliedRule.ruleId && rule.cveId !== appliedRule.cveId);
+        updatedRules.unshift(appliedRule);
+        await commitDynamicRules(updatedRules);
+        await recordHistory('cve', 'automatic_rule_applied', {
+          cveId: appliedRule.cveId,
+          ruleId: appliedRule.ruleId,
         });
-        cveMonitorState.items = cveMonitorState.items.map((i) =>
-          i.id === analyzedCve.id ? analyzedCve : i
-        );
-        if (appliedRule) {
-          const updatedRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== appliedRule.ruleId);
-          updatedRules.unshift(appliedRule);
-          if (isProductionEngineRequired()) await applyProductionRules(updatedRules);
-          engine.upsertDynamicRule(appliedRule);
-          await writeRecord('waf.dynamic_rules', engine.getDynamicRules());
-          await recordHistory('cve', 'automatic_rule_applied', {
-            cveId: appliedRule.cveId,
-            ruleId: appliedRule.ruleId,
-          });
-        }
-        await writeRecord('cve.items', cveMonitorState.items);
       }
+      delete cveRetryState[analyzedCve.id];
+      await Promise.all([
+        writeRecord('cve.items', cveMonitorState.items),
+        writeRecord('cve.retry', cveRetryState),
+      ]);
     } catch (err) {
       console.error('[CVE Auto-Monitor]', err);
+      if (attemptedCveId && aiAttemptStarted) {
+        const previous = cveRetryState[attemptedCveId];
+        const failures = Math.min((previous?.failures ?? 0) + 1, 16);
+        const delayMs = Math.min(5 * 60_000 * 2 ** (failures - 1), 6 * 60 * 60_000);
+        cveRetryState[attemptedCveId] = {
+          failures,
+          nextAttemptAt: new Date(Date.now() + delayMs).toISOString(),
+          error: err instanceof Error ? err.message.slice(0, 300) : 'Falha desconhecida na análise.',
+        };
+        await writeRecord('cve.retry', cveRetryState).catch((writeError) =>
+          console.error('[CVE Retry State]', writeError)
+        );
+      }
+    } finally {
+      cveMonitorRunning = false;
     }
   })();
 }, 300_000);
@@ -581,9 +712,9 @@ async function startServer() {
     const pathname = req.originalUrl.split('?')[0];
     if (
       pathname === '/api/health' ||
-      pathname === '/api/waf/rules.json' ||
       pathname === '/api/auth/login' ||
-      pathname === '/api/auth/session'
+      pathname === '/api/auth/session' ||
+      (pathname === '/api/waf/rules.json' && isInternalEngineSecret(req.get('x-waf-secret') ?? ''))
     ) {
       next();
       return;
@@ -635,6 +766,10 @@ async function startServer() {
         runtime: { mode: 'production', source: 'python-redis', observedAt: new Date().toISOString() },
       });
     }
+  });
+
+  app.get('/api/waf/simulation/state', (_req, res) => {
+    res.json(redactWafSecrets(simulationTelemetryState()));
   });
 
   app.get('/api/waf/metrics', async (req, res) => {
@@ -817,6 +952,96 @@ async function startServer() {
     res.json({ state: redactWafSecrets(simulationTelemetryState()) });
   });
 
+  app.get('/api/waf/topology/draft', (_req, res) => {
+    res.json({
+      draft: topologyOnly(readRecord<Partial<WafConfig> | null>('waf.topology.draft', null) ?? {}),
+      previousAvailable: readRecord<Partial<WafConfig> | null>('waf.topology.previous', null) !== null,
+    });
+  });
+
+  app.post('/api/waf/topology/draft', async (req, res) => {
+    const patch = sanitizeConfigPatch(req.body);
+    if (!patch || Object.keys(patch).length === 0 || Object.keys(patch).some((key) => !TOPOLOGY_CONFIG_FIELDS.has(key as keyof WafConfig))) {
+      res.status(400).json({ error: 'Rascunho de topologia inválido.' });
+      return;
+    }
+    const currentConfig = engine.getState().config;
+    const savedDraft = readRecord<Partial<WafConfig> | null>('waf.topology.draft', null) ?? {};
+    const candidate = { ...currentConfig, ...topologyOnly(savedDraft), ...patch };
+    const validatedCandidate = sanitizeConfigPatch(candidate);
+    if (!validatedCandidate || candidate.wafVip1 === candidate.wafVip2 && candidate.natPort1 === candidate.natPort2) {
+      res.status(400).json({ error: 'A topologia contém IP, CIDR, porta ou listener duplicado inválido.' });
+      return;
+    }
+    try {
+      await writeRecord('waf.topology.draft', topologyOnly(validatedCandidate));
+      await recordHistory('topology', 'draft_saved', { fields: Object.keys(patch) });
+      res.json({ draft: topologyOnly(validatedCandidate), previousAvailable: readRecord('waf.topology.previous', null) !== null });
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível guardar o rascunho.' });
+    }
+  });
+
+  app.post('/api/waf/topology/cancel', async (_req, res) => {
+    try {
+      await deleteRecord('waf.topology.draft');
+      res.json({ draft: null, config: persistedConfig(engine.getState().config) });
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível cancelar o rascunho.' });
+    }
+  });
+
+  app.post('/api/waf/topology/apply', async (_req, res) => {
+    const draft = readRecord<Partial<WafConfig> | null>('waf.topology.draft', null);
+    if (!draft) {
+      res.status(400).json({ error: 'Não existe um rascunho de topologia para aplicar.' });
+      return;
+    }
+    const candidate = sanitizeConfigPatch(draft);
+    if (!candidate || Object.keys(candidate).some((key) => !TOPOLOGY_CONFIG_FIELDS.has(key as keyof WafConfig))) {
+      res.status(400).json({ error: 'Rascunho inválido; reveja IPs, CIDR e portas.' });
+      return;
+    }
+    const validatedConfig = sanitizeConfigPatch({ ...engine.getState().config, ...candidate });
+    if (!validatedConfig || validatedConfig.wafVip1 === validatedConfig.wafVip2 && validatedConfig.natPort1 === validatedConfig.natPort2) {
+      res.status(400).json({ error: 'Rascunho inválido; verifique os campos e listeners duplicados.' });
+      return;
+    }
+    const nextConfig = { ...engine.getState().config, ...validatedConfig };
+    try {
+      const state = await commitTopologyConfig(nextConfig, 'topology_applied');
+      await deleteRecord('waf.topology.draft');
+      res.json({ state, draft: null, previousAvailable: true });
+    } catch (error) {
+      res.status(503).json({ error: error instanceof Error ? error.message : 'Falha ao aplicar a topologia.' });
+    }
+  });
+
+  app.post('/api/waf/topology/restore', async (_req, res) => {
+    const previous = readRecord<Partial<WafConfig> | null>('waf.topology.previous', null);
+    if (!previous) {
+      res.status(404).json({ error: 'Não existe uma cópia anterior para restaurar.' });
+      return;
+    }
+    const candidate = sanitizeConfigPatch(topologyOnly(previous));
+    if (!candidate) {
+      res.status(500).json({ error: 'A cópia anterior é inválida e não foi aplicada.' });
+      return;
+    }
+    const validatedConfig = sanitizeConfigPatch({ ...engine.getState().config, ...candidate });
+    if (!validatedConfig || validatedConfig.wafVip1 === validatedConfig.wafVip2 && validatedConfig.natPort1 === validatedConfig.natPort2) {
+      res.status(500).json({ error: 'A cópia anterior tem uma topologia inválida e não foi aplicada.' });
+      return;
+    }
+    try {
+      const state = await commitTopologyConfig({ ...engine.getState().config, ...validatedConfig }, 'topology_restored');
+      await deleteRecord('waf.topology.draft');
+      res.json({ state, draft: null, previousAvailable: true });
+    } catch (error) {
+      res.status(503).json({ error: error instanceof Error ? error.message : 'Falha ao restaurar a topologia anterior.' });
+    }
+  });
+
   app.post('/api/waf/config', async (req, res) => {
     const partial = sanitizeConfigPatch(req.body);
     if (!partial) {
@@ -863,7 +1088,7 @@ async function startServer() {
   app.post('/api/waf/unban', async (req, res) => {
     const ip = typeof req.body?.ip === 'string' ? req.body.ip.trim() : '';
     const allowlist = req.body?.allowlist === true;
-    if (!ip || !/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$/.test(ip)) {
+    if (!ip || isIP(ip) === 0) {
       res.status(400).json({ error: 'Indique um endereço IP válido (ex: 85.240.10.5).' });
       return;
     }
@@ -900,7 +1125,12 @@ async function startServer() {
     res.json({ state: redactWafSecrets(simulationTelemetryState()) });
   });
 
-  app.get('/api/waf/rules.json', (_req, res) => {
+  app.get('/api/waf/rules.json', (req, res) => {
+    if (!isInternalEngineSecret(req.get('x-waf-secret') ?? '')) {
+      res.status(401).json({ error: 'Acesso interno não autorizado.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       updatedAt: new Date().toISOString(),
       rules: engine.getDynamicRules().filter((r) => r.enabled),
@@ -913,15 +1143,15 @@ async function startServer() {
       res.status(400).json({ error: 'Regra virtual patch inválida.' });
       return;
     }
-    const sandbox = validateRuleAgainstSandbox({
+    const sandbox = await validateRuleAgainstSandbox({
       pattern: rule.pattern,
       flags: rule.flags || 'i',
       targetField: rule.targetField,
       testAttackPayload: rule.testAttackPayload,
     });
-    if (!sandbox.valid || !sandbox.regressionPassed) {
+    if (!sandbox.valid || !sandbox.regressionPassed || !sandbox.attackCaught) {
       res.status(422).json({
-        error: sandbox.error ?? 'Regra reprovada na sandbox de regressão.',
+        error: sandbox.error ?? 'Regra reprovada na sandbox de regressão ou sem deteção do ataque.',
         sandbox,
       });
       return;
@@ -932,16 +1162,14 @@ async function startServer() {
       regressionPassed: sandbox.regressionPassed,
       attackCaught: sandbox.attackCaught,
     };
-    const updatedRules = engine.getDynamicRules().filter((item) => item.ruleId !== saved.ruleId);
+    const updatedRules = engine.getDynamicRules().filter((item) => item.ruleId !== saved.ruleId && item.cveId !== saved.cveId);
     updatedRules.unshift(saved);
     try {
-      if (isProductionEngineRequired()) await applyProductionRules(updatedRules);
-      await writeRecord('waf.dynamic_rules', updatedRules);
+      await commitDynamicRules(updatedRules);
     } catch (err) {
       res.status(503).json({ error: err instanceof Error ? err.message : 'Motor de produção não confirmou a regra.' });
       return;
     }
-    engine.upsertDynamicRule(saved);
     cveMonitorState.items = cveMonitorState.items.map((item) =>
       item.id === saved.cveId
         ? { ...item, coverageStatus: 'PATCH_APPLIED', proposedRule: saved }
@@ -968,13 +1196,12 @@ async function startServer() {
       rule.ruleId === ruleId ? { ...rule, enabled } : rule
     );
     try {
-      if (isProductionEngineRequired()) await applyProductionRules(prospectiveRules);
-      await writeRecord('waf.dynamic_rules', prospectiveRules);
+      await commitDynamicRules(prospectiveRules);
     } catch (err) {
       res.status(503).json({ error: err instanceof Error ? err.message : 'Motor de produção não confirmou a alteração.' });
       return;
     }
-    const updated = engine.toggleDynamicRule(ruleId, enabled)!;
+    const updated = prospectiveRules.find((rule) => rule.ruleId === ruleId)!;
     cveMonitorState.items = cveMonitorState.items.map((item) =>
       item.id === updated.cveId
         ? {
@@ -998,15 +1225,13 @@ async function startServer() {
     }
     const prospectiveRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== ruleId);
     try {
-      if (isProductionEngineRequired()) await applyProductionRules(prospectiveRules);
-      await writeRecord('waf.dynamic_rules', prospectiveRules);
+      await commitDynamicRules(prospectiveRules);
     } catch (err) {
       res.status(503).json({ error: err instanceof Error ? err.message : 'Motor de produção não confirmou a remoção.' });
       return;
     }
-    const removed = engine.removeDynamicRule(ruleId);
     await persistWafState('dynamic_rule_deleted', { ruleId });
-    res.json({ removed, state: redactWafSecrets(await getWafTelemetryState()) });
+    res.json({ removed: true, state: redactWafSecrets(await getWafTelemetryState()) });
   });
 
   app.get('/api/ai/config', (_req, res) => {
@@ -1049,6 +1274,7 @@ async function startServer() {
       await writeRecord('cve.config', {
         autoMonitorEnabled: cveMonitorState.autoMonitorEnabled,
         autoApplyPatches: cveMonitorState.autoApplyPatches,
+        schemaVersion: 2,
       });
       await persistWafState('cve_config_updated', {
         autoMonitorEnabled: cveMonitorState.autoMonitorEnabled,
@@ -1063,7 +1289,7 @@ async function startServer() {
   app.post('/api/cve/sync', async (_req, res) => {
     try {
       await syncCveCatalog();
-      res.json({ cveState: cveMonitorState, state: redactWafSecrets(simulationTelemetryState()) });
+      res.json({ cveState: cveMonitorState, state: redactWafSecrets(await getWafTelemetryState()) });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Falha ao sincronizar feeds CVE.',
@@ -1093,11 +1319,9 @@ async function startServer() {
       });
 
       if (appliedRule) {
-        const prospectiveRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== appliedRule.ruleId);
+        const prospectiveRules = engine.getDynamicRules().filter((rule) => rule.ruleId !== appliedRule.ruleId && rule.cveId !== appliedRule.cveId);
         prospectiveRules.unshift(appliedRule);
-        if (isProductionEngineRequired()) await applyProductionRules(prospectiveRules);
-        await writeRecord('waf.dynamic_rules', prospectiveRules);
-        engine.upsertDynamicRule(appliedRule);
+        await commitDynamicRules(prospectiveRules);
       }
 
       const exists = cveMonitorState.items.some((i) => i.id === analyzedCve.id);
@@ -1184,7 +1408,7 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  const host = process.env.HOST || '0.0.0.0';
+  const host = process.env.HOST || (process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0');
   app.listen(port, host, () => {
     console.log(`Wafbot server listening on http://${host}:${port}`);
   });

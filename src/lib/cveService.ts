@@ -47,12 +47,21 @@ export async function fetchLiveCveFeeds(): Promise<{
   let cisaOk = false;
   let nvdOk = false;
 
+  const endDate = new Date();
+  const startDate = new Date(endDate.getTime() - 90 * 24 * 60 * 60 * 1000);
+  const nvdQuery = new URLSearchParams({
+    keywordSearch: 'Microsoft IIS',
+    resultsPerPage: '50',
+    pubStartDate: startDate.toISOString(),
+    pubEndDate: endDate.toISOString(),
+  });
+  const nvdUrl = `https://services.nvd.nist.gov/rest/json/cves/2.0?${nvdQuery}`;
   const [cisaRes, nvdRes] = await Promise.allSettled([
     fetch('https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json', {
       signal: AbortSignal.timeout(9000),
       headers: { 'User-Agent': 'Wafbot-Security-Radar/2.0' },
     }),
-    fetch('https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=Microsoft%20IIS&resultsPerPage=12', {
+    fetch(nvdUrl, {
       signal: AbortSignal.timeout(9000),
       headers: { 'User-Agent': 'Wafbot-Security-Radar/2.0' },
     }),
@@ -406,7 +415,7 @@ Responde em Português (PT-PT).`;
       headers: testHeaders,
     };
 
-    const sandbox = validateRuleAgainstSandbox({
+    const sandbox = await validateRuleAgainstSandbox({
       pattern: parsed.regexPattern,
       flags: 'i',
       targetField,

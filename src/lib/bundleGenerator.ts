@@ -34,8 +34,10 @@ import math
 import os
 import pickle
 import re
+import regex as safe_re
 import shutil
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote
@@ -139,8 +141,13 @@ async def unban_scheduler():
             now = time.time()
             expired = await r_client.zrangebyscore("pfsense:ban_expiries", 0, now)
             if expired:
-                await sync_pfsense_alias_remove(expired)
-                await r_client.zrem("pfsense:ban_expiries", *expired)
+                removed = await sync_pfsense_alias_remove(expired)
+                if removed:
+                    pipe = r_client.pipeline()
+                    pipe.zrem("pfsense:ban_expiries", *expired)
+                    for ip in expired:
+                        pipe.delete(f"banned:{ip}")
+                    await pipe.execute()
         except Exception as exc:
             logger.error("Erro no scheduler de desbloqueio: %s", exc)
         await asyncio.sleep(30)
@@ -153,15 +160,26 @@ def compile_dynamic_rules(raw_rules: list[dict]):
     compiled = []
     for item in raw_rules:
         try:
-            rx = re.compile(item["pattern"], re.I)
+            pattern = item["pattern"]
+            if not isinstance(pattern, str) or not 4 <= len(pattern) <= 512:
+                raise ValueError("comprimento inválido")
+            rx = safe_re.compile(pattern, safe_re.I)
+            if rx.search("", timeout=0.025):
+                raise ValueError("corresponde a string vazia")
+            target = item.get("targetField", "all")
+            if target not in {"url", "body", "headers", "all"}:
+                raise ValueError("campo-alvo inválido")
+            weight = float(item.get("weight", 0.55))
+            if not 0.0 <= weight <= 0.85:
+                raise ValueError("peso fora de limites")
             compiled.append((
                 rx,
-                float(item.get("weight", 0.55)),
-                item.get("ruleId", "VP-DYNAMIC"),
-                item.get("targetField", "all"),
+                weight,
+                str(item.get("ruleId", "VP-DYNAMIC"))[:100],
+                target,
             ))
         except Exception as exc:
-            logger.warning("Regra dinâmica ignorada (%s): %s", item.get("ruleId"), exc)
+            logger.warning("Regra dinâmica ignorada (%s): %s", item.get("ruleId"), type(exc).__name__)
     return compiled
 
 
@@ -174,10 +192,13 @@ async def dynamic_rules_sync_loop():
         if DYNAMIC_RULES_URL:
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    res = await client.get(DYNAMIC_RULES_URL)
+                    res = await client.get(DYNAMIC_RULES_URL, headers={"X-WAF-Secret": INTERNAL_SECRET})
                     if res.status_code == 200:
                         rules = res.json().get("rules", [])
-                        DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules(rules)
+                        if not isinstance(rules, list):
+                            raise ValueError("formato de regras inválido")
+                        compiled_rules = compile_dynamic_rules(rules)
+                        DYNAMIC_VIRTUAL_PATCHES = compiled_rules
                         last_dynamic_rules_sync = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                         dynamic_rules_sync_error = None
                     else:
@@ -220,6 +241,7 @@ class RequestData(BaseModel):
     body_sample: str = ""
     headers_sample: str = ""
     host: str = ""
+    backend: str = "unknown"
 
 
 class FeedbackData(BaseModel):
@@ -284,13 +306,19 @@ def iis_evasion_boost(url: str, body_sample: str = "", headers_sample: str = "")
             else headers_sample if field == "headers"
             else target
         )
-        if rx.search(field_target):
+        try:
+            matched = rx.search(field_target, timeout=0.002)
+        except TimeoutError:
+            score = 1.0
+            reasons.append("VP_REGEX_TIMEOUT")
+            continue
+        if matched:
             score += weight
             reasons.append(tag)
     if re.search(r"range\\s*:\\s*bytes=[^\\n]*(?:,[^\\n]*){4,}", headers_sample, re.I):
         score += 0.55
         reasons.append("HTTP_RANGE_ABUSE")
-    return min(score, 0.85), reasons
+    return min(score, 1.0), reasons
 
 
 def calc_entropy(text: str) -> float:
@@ -320,6 +348,9 @@ async def trigger_snmp(attacker_ip: str, score: float, reason: str, url: str):
     if not SNMP_ENABLED:
         return
     try:
+        should_send = await r_client.set(f"waf:snmp:dedupe:{attacker_ip}", "1", ex=60, nx=True)
+        if not should_send:
+            return
         trap_oid = ObjectIdentity("1.3.6.1.4.1.99999.0.1")
         await send_notification(
             snmp_engine,
@@ -347,7 +378,7 @@ def pfsense_headers() -> dict:
 
 async def ban_ip_pfsense(attacker_ip: str):
     if not PFSENSE_ENABLED or not PFSENSE_TOKEN or is_protected_ip(attacker_ip):
-        return
+        return False
     if await r_client.get(f"banned:{attacker_ip}"):
         return
 
@@ -380,20 +411,22 @@ async def ban_ip_pfsense(attacker_ip: str):
                         else f"{PFSENSE_URL}/api/v1/firewall/alias"
                     )
                     method = client.patch if PFSENSE_API_VERSION == "v2" else client.put
-                    await method(
+                    update = await method(
                         update_url,
                         headers=pfsense_headers(),
                         json={"id": target.get("id"), "name": PFSENSE_ALIAS, "type": "host", "address": addresses},
                     )
+                    update.raise_for_status()
                     apply_url = (
                         f"{PFSENSE_URL}/api/v2/firewall/apply"
                         if PFSENSE_API_VERSION == "v2"
                         else f"{PFSENSE_URL}/api/v1/firewall/apply"
                     )
-                    await client.post(apply_url, headers=pfsense_headers())
-                    await r_client.setex(f"banned:{attacker_ip}", BAN_TTL_SECONDS, "1")
-                    await r_client.zadd("pfsense:ban_expiries", {attacker_ip: time.time() + BAN_TTL_SECONDS})
-                    logger.info("[pfSense %s] IP %s banido por %ss.", PFSENSE_API_VERSION, attacker_ip, BAN_TTL_SECONDS)
+                    applied = await client.post(apply_url, headers=pfsense_headers())
+                    applied.raise_for_status()
+                await r_client.setex(f"banned:{attacker_ip}", BAN_TTL_SECONDS, "1")
+                await r_client.zadd("pfsense:ban_expiries", {attacker_ip: time.time() + BAN_TTL_SECONDS})
+                logger.info("[pfSense %s] IP %s banido por %ss.", PFSENSE_API_VERSION, attacker_ip, BAN_TTL_SECONDS)
         except Exception as exc:
             logger.error("[pfSense API Erro] %s", exc)
 
@@ -558,6 +591,13 @@ async def admin_state():
     bans = await r_client.zrange("pfsense:ban_expiries", 0, -1, withscores=True)
     config_raw = await r_client.get("waf:runtime_config")
     rules_raw = await r_client.get("waf:dynamic_rules")
+    event_rows = await r_client.lrange("waf:events", 0, 99)
+    events = []
+    for row in event_rows:
+        try:
+            events.append(json.loads(row))
+        except (TypeError, json.JSONDecodeError):
+            continue
     rules = json.loads(rules_raw) if rules_raw else []
     now = time.time()
     return {
@@ -583,6 +623,7 @@ async def admin_state():
             {"ip": ip, "remaining_seconds": max(0, int(expiry - now))}
             for ip, expiry in bans
         ],
+        "events": events,
         "system": system_resource_metrics(),
         "dynamic_rules": rules,
     }
@@ -637,6 +678,7 @@ async def admin_integrations():
 @app.get("/admin/metrics", dependencies=[Depends(verify_internal_secret)])
 async def admin_metrics(days: int = Query(default=1, ge=1, le=30)):
     now = int(time.time())
+    bucket_seconds = 300 if days == 1 else 900 if days == 7 else 3600
     first_bucket = int((now - days * 24 * 60 * 60) // 300) * 300
     last_bucket = int(now // 300) * 300
     buckets = list(range(first_bucket, last_bucket + 1, 300))
@@ -644,27 +686,40 @@ async def admin_metrics(days: int = Query(default=1, ge=1, le=30)):
     for bucket in buckets:
         pipe.hgetall(f"waf:stats:bucket:{bucket}")
     snapshots = await pipe.execute()
-    points = []
+    aggregates = {}
     domain_totals = {}
+    server_totals = {
+        "iis1": {"requests": 0, "allowed": 0, "shadow": 0, "blocked": 0},
+        "iis2": {"requests": 0, "allowed": 0, "shadow": 0, "blocked": 0},
+    }
     for bucket, data in zip(buckets, snapshots):
         values = data or {}
+        aggregate_bucket = int(bucket // bucket_seconds) * bucket_seconds
+        aggregate = aggregates.setdefault(aggregate_bucket, {"total": 0, "allowed": 0, "shadow": 0, "blocked": 0})
+        for key in ("total", "allowed", "shadow", "blocked"):
+            aggregate[key] += int(values.get(key, 0))
         for key, value in values.items():
             if key.startswith("domain:"):
                 domain = key.removeprefix("domain:")
                 domain_totals[domain] = domain_totals.get(domain, 0) + int(value)
-        points.append({
+            elif key.startswith("backend:"):
+                _, backend, metric = key.split(":", 2)
+                if backend in server_totals and metric in server_totals[backend]:
+                    server_totals[backend][metric] += int(value)
+    points = [
+        {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(bucket)),
-            "total": int(values.get("total", 0)),
-            "allowed": int(values.get("allowed", 0)),
-            "shadow": int(values.get("shadow", 0)),
-            "blocked": int(values.get("blocked", 0)),
-        })
+            **values,
+        }
+        for bucket, values in sorted(aggregates.items())
+    ]
     return {
         "source": "python-redis",
         "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "rangeDays": days,
-        "bucketSeconds": 300,
+        "bucketSeconds": bucket_seconds,
         "points": points,
+        "servers": server_totals,
         "domains": sorted(
             [{"domain": domain, "requests": count} for domain, count in domain_totals.items()],
             key=lambda item: item["requests"],
@@ -701,41 +756,58 @@ async def update_runtime_config(req: RuntimeConfig):
 @app.post("/admin/rules", dependencies=[Depends(verify_internal_secret)])
 async def update_dynamic_rules(req: DynamicRulesRequest):
     global DYNAMIC_VIRTUAL_PATCHES
+    if len(req.rules) > 32:
+        raise HTTPException(status_code=413, detail="Limite de 32 regras dinâmicas excedido")
     valid_rules = []
     for rule in req.rules:
         if not isinstance(rule, dict) or not rule.get("ruleId") or not rule.get("pattern"):
             raise HTTPException(status_code=422, detail="Regra dinâmica inválida")
+        pattern = rule["pattern"]
+        if not isinstance(pattern, str) or not 4 <= len(pattern) <= 512:
+            raise HTTPException(status_code=422, detail="Padrão regex fora dos limites permitidos")
         try:
-            re.compile(rule["pattern"], re.I)
-        except re.error as exc:
-            raise HTTPException(status_code=422, detail="Expressão regular inválida") from exc
+            compiled_rule = safe_re.compile(pattern, safe_re.I)
+            if compiled_rule.search("", timeout=0.025):
+                raise ValueError("Regex corresponde a string vazia")
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="Expressão regular inválida ou insegura") from exc
         valid_rules.append(rule)
     compiled = compile_dynamic_rules([rule for rule in valid_rules if rule.get("enabled")])
+    if len(compiled) != sum(1 for rule in valid_rules if rule.get("enabled")):
+        raise HTTPException(status_code=422, detail="Uma ou mais regras ativas falharam na validação")
     await r_client.set("waf:dynamic_rules", json.dumps(valid_rules))
     DYNAMIC_VIRTUAL_PATCHES = compiled
     return {"applied": True, "active_rules": len(compiled)}
 
 
-async def record_request_result(action: str, started_at: float, host: str = ""):
+async def record_request_result(action: str, started_at: float, host: str = "", backend: str = "unknown", event: dict | None = None):
     bucket = int(time.time() // 300) * 300
     bucket_key = f"waf:stats:bucket:{bucket}"
     domain = re.sub(r"[^a-z0-9.:-]", "", host.lower()[:253]) or "unknown"
+    backend_name = backend if backend in {"iis1", "iis2"} else "unknown"
     pipe = r_client.pipeline()
     pipe.incr("waf:stats:total")
     pipe.hincrby(bucket_key, "total", 1)
     pipe.hincrby(bucket_key, f"domain:{domain}", 1)
+    pipe.hincrby(bucket_key, f"backend:{backend_name}:requests", 1)
     if action == "BLOCK":
         pipe.incr("waf:stats:blocked")
         pipe.hincrby(bucket_key, "blocked", 1)
         pipe.hincrby(bucket_key, f"blocked_domain:{domain}", 1)
+        pipe.hincrby(bucket_key, f"backend:{backend_name}:blocked", 1)
     elif action == "SHADOW_ALERT":
         pipe.incr("waf:stats:shadow")
         pipe.hincrby(bucket_key, "shadow", 1)
+        pipe.hincrby(bucket_key, f"backend:{backend_name}:shadow", 1)
     else:
         pipe.incr("waf:stats:allowed")
         pipe.hincrby(bucket_key, "allowed", 1)
+        pipe.hincrby(bucket_key, f"backend:{backend_name}:allowed", 1)
     pipe.hincrbyfloat(bucket_key, "latency_sum", (time.perf_counter() - started_at) * 1000)
     pipe.incrbyfloat("waf:stats:latency_sum", (time.perf_counter() - started_at) * 1000)
+    if event is not None:
+        pipe.lpush("waf:events", json.dumps(event, separators=(",", ":")))
+        pipe.ltrim("waf:events", 0, 499)
     pipe.expire(bucket_key, 31 * 24 * 60 * 60)
     await pipe.execute()
 
@@ -743,8 +815,32 @@ async def record_request_result(action: str, started_at: float, host: str = ""):
 @app.post("/analyze", dependencies=[Depends(verify_internal_secret)])
 async def analyze(req: RequestData, bg: BackgroundTasks):
     started_at = time.perf_counter()
+    timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    event_id = req.request_id or uuid.uuid4().hex
+    event_url = req.url.split("?", 1)[0][:2048]
+    empty_features = {"urlLen": 0, "params": 0, "entropy": 0.0, "bodyLen": 0, "err5m": 0, "rate10s": 0}
     if is_protected_ip(req.ip):
-        await record_request_result("ALLOW", started_at, req.host)
+        event = {
+            "id": event_id,
+            "timestamp": timestamp,
+            "ip": req.ip,
+            "method": req.method[:16],
+            "url": event_url,
+            "bodySize": max(req.content_length, 0),
+            "statusCode": None,
+            "features": empty_features,
+            "baseAnomalyScore": 0.0,
+            "evasionBoost": 0.0,
+            "finalScore": 0.0,
+            "decision": "ALLOWLISTED",
+            "reason": "allowlist",
+            "matches": [],
+            "learned": False,
+            "warmupBlocked": False,
+            "latencyMs": round((time.perf_counter() - started_at) * 1000, 2),
+            "backend": req.backend,
+        }
+        await record_request_result("ALLOW", started_at, req.host, req.backend, event)
         return {"action": "ALLOW", "score": 0.0, "reason": "allowlist"}
 
     features = await extract_features(req)
@@ -755,6 +851,7 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
     model_ready = samples_seen >= MIN_WARMUP_SAMPLES
 
     action = "ALLOW"
+    reason = ""
     if score >= BLOCK_THRESHOLD:
         reason = "+".join(reasons[:2]) if reasons else "AI_Behavioral_Sequence"
         bg.add_task(trigger_snmp, req.ip, score, reason, req.url)
@@ -764,8 +861,35 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
             action = "BLOCK"
             bg.add_task(ban_ip_pfsense, req.ip)
 
-    await record_request_result(action, started_at, req.host)
-    return {"action": action, "score": score, "reason": reason if score >= BLOCK_THRESHOLD else ""}
+    event = {
+        "id": event_id,
+        "timestamp": timestamp,
+        "ip": req.ip,
+        "method": req.method[:16],
+        "url": event_url,
+        "bodySize": max(req.content_length, 0),
+        "statusCode": 403 if action == "BLOCK" else None,
+        "features": {
+            "urlLen": features["url_len"],
+            "params": features["params"],
+            "entropy": features["entropy"],
+            "bodyLen": features["body_len"],
+            "err5m": features["err_5m"],
+            "rate10s": features["rate_10s"],
+        },
+        "baseAnomalyScore": max(0.0, score - boost),
+        "evasionBoost": boost,
+        "finalScore": score,
+        "decision": action,
+        "reason": reason,
+        "matches": [],
+        "learned": False,
+        "warmupBlocked": action == "SHADOW_ALERT" and not model_ready,
+        "latencyMs": round((time.perf_counter() - started_at) * 1000, 2),
+        "backend": req.backend,
+    }
+    await record_request_result(action, started_at, req.host, req.backend, event)
+    return {"action": action, "score": score, "reason": reason}
 
 
 @app.post("/learn", dependencies=[Depends(verify_internal_secret)])
@@ -880,11 +1004,25 @@ function _M.inspect()
 
     local body_sample = ''
     local method = ngx.req.get_method()
-    if method == 'POST' or method == 'PUT' then
+    if method ~= 'GET' and method ~= 'HEAD' and method ~= 'OPTIONS' then
         ngx.req.read_body()
         local raw = ngx.req.get_body_data()
         if raw then
             body_sample = string.sub(raw, 1, 16384)
+        else
+            local body_file = ngx.req.get_body_file()
+            if body_file then
+                local handle = io.open(body_file, 'rb')
+                if not handle then
+                    ngx.log(ngx.ERR, '[wafbot] request body temp file unavailable')
+                    return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
+                end
+                body_sample = handle:read(16384) or ''
+                handle:close()
+            elseif (tonumber(ngx.var.content_length) or 0) > 0 then
+                ngx.log(ngx.ERR, '[wafbot] request body could not be read')
+                return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
+            end
         end
     end
 
@@ -903,17 +1041,23 @@ function _M.inspect()
         content_length = tonumber(ngx.var.content_length) or 0,
         body_sample = body_sample,
         headers_sample = headers_sample,
+        backend = ngx.var.waf_backend or 'unknown',
         host = tostring(h['host'] or ngx.var.host or '')
-    }, 80)
+    }, 250)
 
-    if res and res.status == 200 and res.body then
-        local d = cjson.decode(res.body)
-        if d then
-            ngx.ctx.waf_score = d.score or 0.0
-            if d.action == 'BLOCK' then
-                return ngx.exit(ngx.HTTP_FORBIDDEN)
-            end
-        end
+    if not res or res.status ~= 200 or not res.body then
+        ngx.log(ngx.ERR, '[wafbot] inspection engine unavailable; failing closed')
+        return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
+    end
+
+    local d = cjson.decode(res.body)
+    if not d or (d.action ~= 'ALLOW' and d.action ~= 'BLOCK' and d.action ~= 'SHADOW_ALERT') then
+        ngx.log(ngx.ERR, '[wafbot] invalid inspection response; failing closed')
+        return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
+    end
+    ngx.ctx.waf_score = d.score or 0.0
+    if d.action == 'BLOCK' then
+        return ngx.exit(ngx.HTTP_FORBIDDEN)
     end
 end
 
@@ -1034,6 +1178,7 @@ return _M
         listen ${config.wafVip2}:${config.natPort2} ssl;
         http2 on;
         server_name _;
+        set $waf_backend iis2;
 
         ssl_certificate /etc/ai-waf/certs/fullchain.pem;
         ssl_certificate_key /etc/ai-waf/certs/privkey.pem;
@@ -1076,6 +1221,7 @@ events { worker_connections 4096; }
 http {
     lua_package_path '/opt/wafbot/nginx/?.lua;;';
     client_max_body_size ${config.nginxMaxBodyMb}m;
+    client_body_buffer_size 64k;
     server_tokens off;
 
     # Preserva WebSockets/SignalR + Keepalive para apps ASP.NET
@@ -1122,6 +1268,7 @@ http {
         listen ${config.wafVip1}:${config.natPort1} ssl;
         http2 on;
         server_name _;
+        set $waf_backend iis1;
 
         ssl_certificate /etc/ai-waf/certs/fullchain.pem;
         ssl_certificate_key /etc/ai-waf/certs/privkey.pem;
@@ -1417,6 +1564,7 @@ with httpx.Client(verify=False, timeout=4.0) as client:
 uvicorn==0.34.0
 redis==5.2.1
 river==0.22.0
+regex==2026.12.10
 pysnmp-lextudio==6.3.0
 httpx==0.28.1
 `;

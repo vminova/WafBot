@@ -63,9 +63,19 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
+const TOPOLOGY_FIELDS: Array<keyof WafConfig> = [
+  'wanIp1', 'wanIp2', 'wafVip1', 'wafVip2', 'iisIp', 'iis2Ip', 'iis1Port', 'iis2Port',
+  'iis1Protocol', 'iis2Protocol', 'natPort1', 'natPort2', 'wafLxcIp', 'adminLanCidr',
+];
+
+function pickTopologyConfig(config: Partial<WafConfig>): Partial<WafConfig> {
+  return Object.fromEntries(TOPOLOGY_FIELDS.filter((field) => config[field] !== undefined).map((field) => [field, config[field]])) as Partial<WafConfig>;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [state, setState] = useState<WafTelemetryState | null>(null);
+  const [simulationState, setSimulationState] = useState<WafTelemetryState | null>(null);
   const [cveState, setCveState] = useState<CveMonitorSnapshot | null>(null);
   const [aiConfig, setAiConfig] = useState<AiConfigSnapshot | null>(null);
   const [analyzingCveId, setAnalyzingCveId] = useState<string | null>(null);
@@ -91,10 +101,11 @@ export default function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const [wafRes, cveRes, aiRes] = await Promise.all([
+      const [wafRes, cveRes, aiRes, simulationRes] = await Promise.all([
         apiFetch('/api/waf/state'),
         apiFetch('/api/cve/state'),
         apiFetch('/api/ai/config'),
+        apiFetch('/api/waf/simulation/state'),
       ]);
       if (!wafRes.ok) throw new Error(`HTTP ${wafRes.status}`);
       const data = (await wafRes.json()) as WafTelemetryState;
@@ -102,8 +113,8 @@ export default function App() {
       if (cveRes.ok) {
         setCveState((await cveRes.json()) as CveMonitorSnapshot);
       }
-      if (aiRes.ok) {
-        setAiConfig((await aiRes.json()) as AiConfigSnapshot);
+      if (simulationRes.ok) {
+        setSimulationState((await simulationRes.json()) as WafTelemetryState);
       }
       setError(null);
     } catch (err) {
@@ -157,6 +168,7 @@ export default function App() {
       setAuthenticated(false);
       setAuthUsername('');
       setState(null);
+      setSimulationState(null);
       setCveState(null);
       setAiConfig(null);
       setError('A sessão expirou. Inicie sessão novamente.');
@@ -176,7 +188,8 @@ export default function App() {
       const data = (await res.json().catch(() => ({}))) as { state?: WafTelemetryState; error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.state) {
-        setState(data.state);
+        if (data.state.runtime?.mode === 'simulation') setSimulationState(data.state);
+        else setState(data.state);
       } else {
         await fetchState();
       }
@@ -199,6 +212,7 @@ export default function App() {
       setAuthenticated(false);
       setAuthUsername('');
       setState(null);
+      setSimulationState(null);
       setCveState(null);
       setAiConfig(null);
       setError(null);
@@ -229,6 +243,58 @@ export default function App() {
 
   const handleUpdateConfig = async (partial: Partial<WafConfig>) => {
     await runAction('/api/waf/config', partial);
+  };
+
+  const handleSaveTopologyDraft = async (draft: Partial<WafConfig>) => {
+    setBusy(true);
+    try {
+      const response = await apiFetch('/api/waf/topology/draft', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pickTopologyConfig(draft)),
+      });
+      const data = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApplyTopologyDraft = async (): Promise<WafConfig> => {
+    setBusy(true);
+    try {
+      const response = await apiFetch('/api/waf/topology/apply', { method: 'POST' });
+      const data = await response.json() as { state?: WafTelemetryState; error?: string };
+      if (!response.ok || !data.state) throw new Error(data.error || `HTTP ${response.status}`);
+      setState(data.state);
+      return data.state.config;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelTopologyDraft = async () => {
+    setBusy(true);
+    try {
+      const response = await apiFetch('/api/waf/topology/cancel', { method: 'POST' });
+      const data = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreTopology = async (): Promise<WafConfig> => {
+    setBusy(true);
+    try {
+      const response = await apiFetch('/api/waf/topology/restore', { method: 'POST' });
+      const data = await response.json() as { state?: WafTelemetryState; error?: string };
+      if (!response.ok || !data.state) throw new Error(data.error || `HTTP ${response.status}`);
+      setState(data.state);
+      return data.state.config;
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleUnbanIp = async (ip: string, allowlist = false) => {
@@ -659,7 +725,11 @@ export default function App() {
               {activeTab === 'topology' && (
                 <NetworkTopologyCard
                   config={state.config}
-                  onUpdateConfig={handleUpdateConfig}
+                  busy={busy}
+                  onSaveDraft={handleSaveTopologyDraft}
+                  onApplyDraft={handleApplyTopologyDraft}
+                  onCancelDraft={handleCancelTopologyDraft}
+                  onRestorePrevious={handleRestoreTopology}
                 />
               )}
               {activeTab === 'certs' && <CertificatesView />}

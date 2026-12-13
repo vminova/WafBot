@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import type {
   ActionDecision,
   BannedIpEntry,
@@ -14,8 +15,8 @@ export const DEFAULT_WAF_CONFIG: WafConfig = {
   wafLxcIp: '10.0.100.10',
   wafVip1: '10.0.100.11',
   wafVip2: '10.0.100.12',
-  wanIp1: 'IP-Publico-1',
-  wanIp2: 'IP-Publico-2',
+  wanIp1: '198.51.100.10',
+  wanIp2: '203.0.113.10',
   adminLanCidr: '10.0.100.0/24',
   natPort1: 443,
   iisIp: '10.0.100.15',
@@ -306,76 +307,107 @@ const LEGITIMATE_REGRESSION_SAMPLES: Array<{
   { url: '/faturas/consultar.aspx?ano=2026', body: 'id=42', headers: {} },
 ];
 
-export function validateRuleAgainstSandbox(rule: {
+export async function validateRuleAgainstSandbox(rule: {
   pattern: string;
   flags?: string;
   targetField: DynamicPatchRule['targetField'];
   testAttackPayload: DynamicPatchRule['testAttackPayload'];
-}): { valid: boolean; regressionPassed: boolean; attackCaught: boolean; error?: string } {
+}): Promise<{ valid: boolean; regressionPassed: boolean; attackCaught: boolean; error?: string }> {
   const cleaned = rule.pattern.trim();
-  if (cleaned.length < 4 || cleaned === '.*' || cleaned === '.+') {
+  const flags = rule.flags || 'i';
+  if (cleaned.length < 4 || cleaned.length > 512 || !/^[imsu]*$/.test(flags)) {
     return {
       valid: false,
       regressionPassed: false,
       attackCaught: false,
-      error: 'Padrão regex demasiado curto ou permissivo.',
+      error: 'Padrão regex ou flags fora dos limites permitidos.',
     };
   }
 
-  let rx: RegExp;
-  try {
-    rx = new RegExp(cleaned, rule.flags || 'i');
-  } catch (err) {
-    return {
+  const source = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    try {
+      const regex = new RegExp(workerData.pattern, workerData.flags);
+      if (regex.test('')) {
+        parentPort.postMessage({ valid: false, regressionPassed: false, attackCaught: false, error: 'Regex faz match com string vazia.' });
+      } else {
+        const pickTarget = (sample) => {
+          let decoded = sample.url;
+          for (let index = 0; index < 3; index += 1) {
+            try {
+              const next = decodeURIComponent(decoded);
+              if (next === decoded) break;
+              decoded = next;
+            } catch {
+              break;
+            }
+          }
+          const headers = Object.entries(sample.headers).map(([key, value]) => key + ': ' + value).join('\\n');
+          if (workerData.targetField === 'url') return sample.url + ' ' + decoded;
+          if (workerData.targetField === 'body') return sample.body;
+          if (workerData.targetField === 'headers') return headers;
+          return sample.url + ' ' + decoded + ' ' + sample.body + ' ' + headers;
+        };
+        const regressionPassed = workerData.samples.every((sample) => !regex.test(pickTarget(sample)));
+        const attackCaught = regex.test(pickTarget(workerData.attack));
+        parentPort.postMessage({
+          valid: true,
+          regressionPassed,
+          attackCaught,
+          error: !regressionPassed ? 'A regra disparou um falso positivo na suite legítima ASP.NET/IIS.' : !attackCaught ? 'A regra não detetou o payload de ataque de validação.' : undefined,
+        });
+      }
+    } catch (error) {
+      parentPort.postMessage({ valid: false, regressionPassed: false, attackCaught: false, error: error instanceof Error ? error.message : 'Regex inválida' });
+    }
+  `;
+
+  const worker = new Worker(source, {
+    eval: true,
+    workerData: {
+      pattern: cleaned,
+      flags,
+      targetField: rule.targetField,
+      samples: LEGITIMATE_REGRESSION_SAMPLES,
+      attack: {
+        url: rule.testAttackPayload.url || '/',
+        body: rule.testAttackPayload.body || '',
+        headers: rule.testAttackPayload.headers || {},
+      },
+    },
+  });
+
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = (result: { valid: boolean; regressionPassed: boolean; attackCaught: boolean; error?: string }) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      void worker.terminate();
+      resolve(result);
+    };
+    const timeout = setTimeout(() => finish({
       valid: false,
       regressionPassed: false,
       attackCaught: false,
-      error: err instanceof Error ? err.message : 'Regex inválida',
-    };
-  }
-
-  // Reject patterns that match empty string
-  if (''.match(rx)) {
-    return {
+      error: 'A regex excedeu o limite de execução da sandbox.',
+    }), 100);
+    worker.once('message', finish);
+    worker.once('error', () => finish({
       valid: false,
       regressionPassed: false,
       attackCaught: false,
-      error: 'Regex faz match com string vazia (risco de falso positivo total).',
-    };
-  }
-
-  const pickTarget = (url: string, body: string, headers: Record<string, string>) => {
-    const decoded = safeDecode(url, 3);
-    const headersText = Object.entries(headers)
-      .map(([k, v]) => `${k}: ${v}`)
-      .join('\n');
-    if (rule.targetField === 'url') return `${url} ${decoded}`;
-    if (rule.targetField === 'body') return body;
-    if (rule.targetField === 'headers') return headersText;
-    return `${url} ${decoded} ${body} ${headersText}`;
-  };
-
-  const regressionPassed = LEGITIMATE_REGRESSION_SAMPLES.every(
-    (s) => !pickTarget(s.url, s.body, s.headers).match(rx)
-  );
-
-  const attackTarget = pickTarget(
-    rule.testAttackPayload.url || '/',
-    rule.testAttackPayload.body || '',
-    rule.testAttackPayload.headers || {}
-  );
-  const attackCaught = Boolean(attackTarget.match(rx));
-
-  return {
-    valid: true,
-    regressionPassed,
-    attackCaught,
-    error: !regressionPassed
-      ? 'A regra disparou um falso positivo na suite legítima ASP.NET/IIS.'
-      : !attackCaught
-      ? 'A regra não detetou o payload de ataque de validação.'
-      : undefined,
-  };
+      error: 'Falha ao executar a regex isolada.',
+    }));
+    worker.once('exit', (code) => {
+      if (code !== 0 && !finished) finish({
+        valid: false,
+        regressionPassed: false,
+        attackCaught: false,
+        error: 'A sandbox de regex terminou inesperadamente.',
+      });
+    });
+  });
 }
 
 function ipToUint32(ip: string): number | null {
@@ -823,6 +855,10 @@ export class WafbotEngine {
 
   getDynamicRules(): DynamicPatchRule[] {
     return this.dynamicRules;
+  }
+
+  replaceDynamicRules(rules: DynamicPatchRule[]): void {
+    this.dynamicRules = rules.map((rule) => ({ ...rule }));
   }
 
   upsertDynamicRule(rule: DynamicPatchRule): DynamicPatchRule {

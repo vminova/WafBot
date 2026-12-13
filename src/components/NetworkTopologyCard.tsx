@@ -1,12 +1,107 @@
+import { useEffect, useState } from 'react';
+import { apiFetch } from '../lib/apiClient.ts';
 import { ArrowRight, CheckCircle2, Globe, Lock, RotateCcw, Server, Shield, ShieldCheck } from 'lucide-react';
 import type { WafConfig } from '../types/waf.ts';
 
 interface NetworkTopologyCardProps {
   config: WafConfig;
-  onUpdateConfig?: (partial: Partial<WafConfig>) => Promise<void>;
+  busy: boolean;
+  onSaveDraft: (draft: Partial<WafConfig>) => Promise<void>;
+  onApplyDraft: () => Promise<WafConfig>;
+  onCancelDraft: () => Promise<void>;
+  onRestorePrevious: () => Promise<WafConfig>;
 }
 
-export function NetworkTopologyCard({ config, onUpdateConfig }: NetworkTopologyCardProps) {
+export function NetworkTopologyCard({
+  config: appliedConfig,
+  busy,
+  onSaveDraft,
+  onApplyDraft,
+  onCancelDraft,
+  onRestorePrevious,
+}: NetworkTopologyCardProps) {
+  const [config, setConfig] = useState(appliedConfig);
+  const [hasSavedDraft, setHasSavedDraft] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [previousAvailable, setPreviousAvailable] = useState(false);
+  const [topologyFeedback, setTopologyFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void apiFetch('/api/waf/topology/draft')
+      .then(async (response) => {
+        const data = await response.json() as { draft?: Partial<WafConfig>; previousAvailable?: boolean };
+        if (!response.ok || !active) return;
+        const draft = data.draft ?? {};
+        if (Object.keys(draft).length > 0) {
+          setConfig({ ...appliedConfig, ...draft });
+          setHasSavedDraft(true);
+        }
+        setPreviousAvailable(data.previousAvailable === true);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!hasSavedDraft && !hasUnsavedChanges) setConfig(appliedConfig);
+  }, [appliedConfig, hasSavedDraft, hasUnsavedChanges]);
+
+  const updateDraft = (partial: Partial<WafConfig>) => {
+    setConfig((current) => ({ ...current, ...partial }));
+    setHasUnsavedChanges(true);
+  };
+
+  const saveDraft = async () => {
+    try {
+      await onSaveDraft(config);
+      setHasSavedDraft(true);
+      setHasUnsavedChanges(false);
+      setTopologyFeedback('Rascunho guardado; ainda não aplicado ao OpenResty.');
+    } catch (error) {
+      setTopologyFeedback(error instanceof Error ? error.message : 'Falha ao guardar o rascunho.');
+    }
+  };
+
+  const applyDraft = async () => {
+    try {
+      const applied = await onApplyDraft();
+      setConfig(applied);
+      setHasSavedDraft(false);
+      setHasUnsavedChanges(false);
+      setTopologyFeedback('Topologia validada e aplicada.');
+      setPreviousAvailable(true);
+    } catch (error) {
+      setTopologyFeedback(error instanceof Error ? error.message : 'Falha ao aplicar a topologia.');
+    }
+  };
+
+  const cancelDraft = async () => {
+    try {
+      await onCancelDraft();
+      setConfig(appliedConfig);
+      setHasSavedDraft(false);
+      setHasUnsavedChanges(false);
+      setTopologyFeedback('Rascunho cancelado.');
+    } catch (error) {
+      setTopologyFeedback(error instanceof Error ? error.message : 'Falha ao cancelar o rascunho.');
+    }
+  };
+
+  const restorePrevious = async () => {
+    try {
+      const restored = await onRestorePrevious();
+      setConfig(restored);
+      setHasSavedDraft(false);
+      setHasUnsavedChanges(false);
+      setTopologyFeedback('Configuração anterior restaurada e aplicada.');
+      setPreviousAvailable(true);
+    } catch (error) {
+      setTopologyFeedback(error instanceof Error ? error.message : 'Falha ao restaurar a topologia.');
+    }
+  };
+
+  const onUpdateConfig = updateDraft;
   const natRules = [
     {
       label: 'NAT 1 → IIS 1 (~10 DNS)',
@@ -63,6 +158,19 @@ export function NetworkTopologyCard({ config, onUpdateConfig }: NetworkTopologyC
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 Define os 2 VIPs locais na mesma LXC para escutar ambos os NATs na porta 443 sem colisões.
               </p>
+            </div>
+          </div>
+
+          <div className="mt-5 flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950 sm:flex-row sm:items-center sm:justify-between">
+            <div className="text-xs text-slate-600 dark:text-slate-300">
+              {hasSavedDraft ? 'Rascunho guardado, ainda não ativo.' : hasUnsavedChanges ? 'Alterações locais por guardar.' : 'A configuração aplicada mantém-se ativa até aplicar um rascunho.'}
+              {topologyFeedback && <p className="mt-1 font-medium">{topologyFeedback}</p>}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => void cancelDraft()} disabled={busy || (!hasSavedDraft && !hasUnsavedChanges)} className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium disabled:opacity-50 dark:border-slate-700">Cancelar</button>
+              <button type="button" onClick={() => void saveDraft()} disabled={busy || !hasUnsavedChanges} className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium disabled:opacity-50 dark:border-slate-700">Guardar</button>
+              <button type="button" onClick={() => void applyDraft()} disabled={busy || !hasSavedDraft || hasUnsavedChanges} className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-sky-600">Aplicar</button>
+              <button type="button" onClick={() => void restorePrevious()} disabled={busy || !previousAvailable} className="rounded-md border border-amber-300 px-3 py-1.5 text-xs font-medium text-amber-800 disabled:opacity-50 dark:border-amber-800 dark:text-amber-300">Restaurar anterior</button>
             </div>
           </div>
 

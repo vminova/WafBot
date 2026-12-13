@@ -42,16 +42,27 @@ function pruneBackups(): void {
   const base = path.basename(databasePath);
   const backups = fs.readdirSync(directory)
     .filter((name) => name.startsWith(`${base}.backup-`))
-    .sort()
-    .reverse();
-  for (const name of backups.slice(5)) {
-    fs.rmSync(path.join(directory, name), { force: true });
+    .map((name) => ({ name, modifiedAt: fs.statSync(path.join(directory, name)).mtimeMs }))
+    .sort((left, right) => right.modifiedAt - left.modifiedAt);
+  const backupGroups = [
+    { files: backups.filter(({ name }) => name.includes('.backup-daily-')), keep: 35 },
+    { files: backups.filter(({ name }) => name.includes('.backup-config-')), keep: 30 },
+    { files: backups.filter(({ name }) => !name.includes('.backup-daily-') && !name.includes('.backup-config-')), keep: 5 },
+  ];
+  for (const { files, keep } of backupGroups) {
+    for (const { name } of files.slice(keep)) fs.rmSync(path.join(directory, name), { force: true });
   }
 }
 
-async function createBackup(): Promise<void> {
+async function createBackup(reason: 'daily' | 'config'): Promise<void> {
   if (databasePath === ':memory:') return;
-  const backupPath = `${databasePath}.backup-${new Date().toISOString().replaceAll(':', '-')}-${randomBytes(4).toString('hex')}`;
+  const date = new Date().toISOString().slice(0, 10);
+  if (reason === 'daily') {
+    const directory = path.dirname(databasePath);
+    const base = path.basename(databasePath);
+    if (fs.readdirSync(directory).some((name) => name.startsWith(`${base}.backup-daily-${date}-`))) return;
+  }
+  const backupPath = `${databasePath}.backup-${reason}-${date}-${randomBytes(4).toString('hex')}`;
   await backup(database, backupPath);
   fs.chmodSync(backupPath, 0o600);
   pruneBackups();
@@ -59,9 +70,9 @@ async function createBackup(): Promise<void> {
 
 let writeQueue = Promise.resolve();
 
-function withWriteLock(write: () => void): Promise<void> {
+function withWriteLock(write: () => void, backupReason: 'daily' | 'config' = 'daily'): Promise<void> {
   const operation = writeQueue.then(async () => {
-    await createBackup();
+    await createBackup(backupReason);
     database.exec('BEGIN IMMEDIATE');
     try {
       write();
@@ -96,13 +107,13 @@ export async function writeRecord(key: string, value: unknown): Promise<void> {
         record_value = excluded.record_value,
         updated_at = excluded.updated_at
     `).run(key, JSON.stringify(value), new Date().toISOString());
-  });
+  }, key === 'waf.config' ? 'config' : 'daily');
 }
 
 export async function deleteRecord(key: string): Promise<void> {
   await withWriteLock(() => {
     database.prepare('DELETE FROM state_records WHERE record_key = ?').run(key);
-  });
+  }, key === 'waf.config' ? 'config' : 'daily');
 }
 
 export async function recordHistory(category: string, action: string, details: unknown): Promise<void> {

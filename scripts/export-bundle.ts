@@ -74,4 +74,16 @@ for (const file of files) {
   }
 }
 
+const { internalSecretToken: _internalSecretToken, snmpCommunity: _snmpCommunity, ...savedConfig } = config;
+const configTemporaryPath = `${overrideConfigPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+try {
+  fs.writeFileSync(configTemporaryPath, `${JSON.stringify(savedConfig, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  fs.renameSync(configTemporaryPath, overrideConfigPath);
+} catch (error) {
+  try {
+    fs.unlinkSync(configTemporaryPath);
+  } catch {
+  }
+  throw error;
+}
 console.log(`==> [WafBot by vminova] ${files.length} ficheiros exportados para ${targetDir} (.env preservado).`);

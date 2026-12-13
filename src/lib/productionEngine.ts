@@ -1,7 +1,8 @@
+import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parse } from 'dotenv';
-import type { DynamicPatchRule, WafConfig } from '../types/waf.ts';
+import type { DynamicPatchRule, WafConfig, WafInspectionEvent } from '../types/waf.ts';
 
 export interface ProductionEngineState {
   status: 'ok';
@@ -23,6 +24,7 @@ export interface ProductionEngineState {
     activeDynamicRules: number;
   };
   bans: Array<{ ip: string; remaining_seconds: number }>;
+  events: WafInspectionEvent[];
   dynamic_rules: DynamicPatchRule[];
   system: {
     cpuLoad1m: number | null;
@@ -57,6 +59,7 @@ export interface ProductionMetrics {
     blocked: number;
   }>;
   domains: Array<{ domain: string; requests: number }>;
+  servers: Record<'iis1' | 'iis2', { requests: number; allowed: number; shadow: number; blocked: number }>;
 }
 
 const engineUrl = (process.env.WAFBOT_ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -71,6 +74,14 @@ function getInternalSecret(): string {
   } catch {
     return '';
   }
+}
+
+export function isInternalEngineSecret(candidate: string): boolean {
+  const secret = getInternalSecret();
+  if (!secret) return false;
+  const expected = Buffer.from(secret);
+  const supplied = Buffer.from(candidate);
+  return expected.length === supplied.length && timingSafeEqual(expected, supplied);
 }
 
 export function isProductionEngineRequired(): boolean {

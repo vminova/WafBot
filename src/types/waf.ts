@@ -27,7 +27,7 @@ export interface WafInspectionEvent {
   url: string;
   headers?: Record<string, string>;
   bodySize: number;
-  statusCode: number;
+  statusCode: number | null;
   features: WafFeatures;
   baseAnomalyScore: number;
   evasionBoost: number;
@@ -38,6 +38,7 @@ export interface WafInspectionEvent {
   learned: boolean;
   warmupBlocked: boolean;
   latencyMs: number;
+  backend?: string;
 }
 
 export interface BannedIpEntry {
