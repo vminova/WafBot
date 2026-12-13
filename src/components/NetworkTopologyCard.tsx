@@ -4,14 +4,9 @@ import type { WafConfig } from '../types/waf.ts';
 interface NetworkTopologyCardProps {
   config: WafConfig;
   onUpdateConfig?: (partial: Partial<WafConfig>) => Promise<void>;
-  onNavigateDeploy?: () => void;
 }
 
-export function NetworkTopologyCard({
-  config,
-  onUpdateConfig,
-  onNavigateDeploy,
-}: NetworkTopologyCardProps) {
+export function NetworkTopologyCard({ config, onUpdateConfig }: NetworkTopologyCardProps) {
   const natRules = [
     {
       label: 'NAT 1 → IIS 1 (~10 DNS)',
@@ -69,16 +64,6 @@ export function NetworkTopologyCard({
                 Define os 2 VIPs locais na mesma LXC para escutar ambos os NATs na porta 443 sem colisões.
               </p>
             </div>
-            {onNavigateDeploy && (
-              <button
-                type="button"
-                onClick={onNavigateDeploy}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-              >
-                Abrir Pacote Deploy v2
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-            )}
           </div>
 
           <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">

@@ -1,21 +1,11 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import type { CveAdvisoryItem, DynamicPatchRule, RuleTargetField } from '../types/waf.ts';
+import {
+  generateStructuredWithAi,
+  researchWithAi,
+  type AiSelection,
+} from './aiProvider.ts';
 import { validateRuleAgainstSandbox } from './wafEngine.ts';
-
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY não configurada no servidor (Secrets).');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
 
 interface CisaKevCatalog {
   vulnerabilities?: Array<{
@@ -201,7 +191,7 @@ export async function lookupSingleCve(cveId: string): Promise<CveAdvisoryItem> {
       }
     }
   } catch {
-    // Fall through to manual advisory shell that Gemini Search grounding will enrich
+    // Fall through to manual advisory shell that the selected AI provider will enrich
   }
 
   return {
@@ -220,7 +210,7 @@ export async function lookupSingleCve(cveId: string): Promise<CveAdvisoryItem> {
   };
 }
 
-interface GeminiRuleSynthesis {
+interface CveRuleSynthesis {
   title: string;
   severity: string;
   knownExploited: boolean;
@@ -246,37 +236,23 @@ export async function analyzeCveAndSynthesizePatch(params: {
   cve: CveAdvisoryItem;
   activeRules: string[];
   autoApply: boolean;
+  selection: AiSelection;
 }): Promise<{
   analyzedCve: CveAdvisoryItem;
   appliedRule?: DynamicPatchRule;
 }> {
-  const ai = getGeminiClient();
-
-  // Passo 1: Pesquisa fundamentada em tempo real (Google Search Grounding) sobre o CVE e vetores HTTP
-  const researchResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `Pesquisa detalhes técnicos atuais sobre a vulnerabilidade ${params.cve.id} (${params.cve.title}).
+  const researchResponse = await researchWithAi(
+    params.selection,
+    `Pesquisa detalhes técnicos atuais sobre a vulnerabilidade ${params.cve.id} (${params.cve.title}).
 Descrição inicial: ${params.cve.description}
 Identifica:
 1) Componentes afetados (IIS, HTTP.sys, ASP.NET, SharePoint, Exchange, etc.) e gravidade/exploração ativa.
 2) Se existe vetor de ataque observável na camada HTTP (URL, query string, body POST, cabeçalhos HTTP, bypass de path).
-3) Que remediação obrigatória é necessária no servidor Windows/IIS (patches, rotação de machineKey, etc.).`,
-    config: {
-      tools: [{ googleSearch: {} }],
-    },
-  });
+3) Que remediação obrigatória é necessária no servidor Windows/IIS (patches, rotação de machineKey, etc.).`
+  );
 
-  const groundedSummary = researchResponse.text ?? params.cve.description;
-  const chunks = researchResponse.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-  const groundedRefs: Array<{ title: string; url: string }> = [];
-  for (const ch of chunks) {
-    if (ch.web?.uri) {
-      groundedRefs.push({
-        title: ch.web.title || 'Fonte Web',
-        url: ch.web.uri,
-      });
-    }
-  }
+  const groundedSummary = researchResponse.text || params.cve.description;
+  const groundedRefs = researchResponse.references;
 
   // Passo 2: Avaliação estruturada contra as regras atuais do Wafbot + síntese segura de Virtual Patch
   const structuredPrompt = `És o engenheiro de segurança do Wafbot (WAF para Windows IIS com OpenResty HTTP/1.1 proxy + motor de assinaturas Regex).
@@ -302,60 +278,105 @@ Se coverageStatus for "GAP_PATCHABLE", define hasProposedRule=true com:
 Se não for GAP_PATCHABLE, define hasProposedRule=false e strings vazias nos campos da regra.
 Responde em Português (PT-PT).`;
 
-  const synthResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: structuredPrompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          severity: { type: Type.STRING },
-          knownExploited: { type: Type.BOOLEAN },
-          summaryPt: { type: Type.STRING },
-          coverageStatus: { type: Type.STRING },
-          canMitigateAtWaf: { type: Type.BOOLEAN },
-          reasoningPt: { type: Type.STRING },
-          osRemediationPt: { type: Type.STRING },
-          hasProposedRule: { type: Type.BOOLEAN },
-          ruleId: { type: Type.STRING },
-          ruleLabel: { type: Type.STRING },
-          regexPattern: { type: Type.STRING },
-          targetField: { type: Type.STRING },
-          weight: { type: Type.NUMBER },
-          testMethod: { type: Type.STRING },
-          testUrl: { type: Type.STRING },
-          testBody: { type: Type.STRING },
-          testHeaderName: { type: Type.STRING },
-          testHeaderValue: { type: Type.STRING },
+  const responseSchemas = {
+    standard: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        title: { type: 'string' },
+        severity: { type: 'string' },
+        knownExploited: { type: 'boolean' },
+        summaryPt: { type: 'string' },
+        coverageStatus: {
+          type: 'string',
+          enum: ['COVERED', 'GAP_PATCHABLE', 'OS_PATCH_REQUIRED'],
         },
-        required: [
-          'title',
-          'severity',
-          'knownExploited',
-          'summaryPt',
-          'coverageStatus',
-          'canMitigateAtWaf',
-          'reasoningPt',
-          'osRemediationPt',
-          'hasProposedRule',
-          'ruleId',
-          'ruleLabel',
-          'regexPattern',
-          'targetField',
-          'weight',
-          'testMethod',
-          'testUrl',
-          'testBody',
-          'testHeaderName',
-          'testHeaderValue',
-        ],
+        canMitigateAtWaf: { type: 'boolean' },
+        reasoningPt: { type: 'string' },
+        osRemediationPt: { type: 'string' },
+        hasProposedRule: { type: 'boolean' },
+        ruleId: { type: 'string' },
+        ruleLabel: { type: 'string' },
+        regexPattern: { type: 'string' },
+        targetField: { type: 'string', enum: ['url', 'body', 'headers', 'all'] },
+        weight: { type: 'number' },
+        testMethod: { type: 'string' },
+        testUrl: { type: 'string' },
+        testBody: { type: 'string' },
+        testHeaderName: { type: 'string' },
+        testHeaderValue: { type: 'string' },
       },
+      required: [
+        'title',
+        'severity',
+        'knownExploited',
+        'summaryPt',
+        'coverageStatus',
+        'canMitigateAtWaf',
+        'reasoningPt',
+        'osRemediationPt',
+        'hasProposedRule',
+        'ruleId',
+        'ruleLabel',
+        'regexPattern',
+        'targetField',
+        'weight',
+        'testMethod',
+        'testUrl',
+        'testBody',
+        'testHeaderName',
+        'testHeaderValue',
+      ],
     },
-  });
+    gemini: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        severity: { type: Type.STRING },
+        knownExploited: { type: Type.BOOLEAN },
+        summaryPt: { type: Type.STRING },
+        coverageStatus: { type: Type.STRING },
+        canMitigateAtWaf: { type: Type.BOOLEAN },
+        reasoningPt: { type: Type.STRING },
+        osRemediationPt: { type: Type.STRING },
+        hasProposedRule: { type: Type.BOOLEAN },
+        ruleId: { type: Type.STRING },
+        ruleLabel: { type: Type.STRING },
+        regexPattern: { type: Type.STRING },
+        targetField: { type: Type.STRING },
+        weight: { type: Type.NUMBER },
+        testMethod: { type: Type.STRING },
+        testUrl: { type: Type.STRING },
+        testBody: { type: Type.STRING },
+        testHeaderName: { type: Type.STRING },
+        testHeaderValue: { type: Type.STRING },
+      },
+      required: [
+        'title',
+        'severity',
+        'knownExploited',
+        'summaryPt',
+        'coverageStatus',
+        'canMitigateAtWaf',
+        'reasoningPt',
+        'osRemediationPt',
+        'hasProposedRule',
+        'ruleId',
+        'ruleLabel',
+        'regexPattern',
+        'targetField',
+        'weight',
+        'testMethod',
+        'testUrl',
+        'testBody',
+        'testHeaderName',
+        'testHeaderValue',
+      ],
+    },
+  };
 
-  const parsed = JSON.parse((synthResponse.text ?? '{}').trim()) as GeminiRuleSynthesis;
+  const synthText = await generateStructuredWithAi(params.selection, structuredPrompt, responseSchemas);
+  const parsed = JSON.parse(synthText.trim()) as CveRuleSynthesis;
   const targetField: RuleTargetField =
     parsed.targetField === 'url' ||
     parsed.targetField === 'body' ||

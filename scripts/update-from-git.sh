@@ -45,6 +45,8 @@ Environment=NODE_ENV=production
 Environment=PORT=3000
 Environment=HOST=0.0.0.0
 EnvironmentFile=-/etc/wafbot-ui.env
+StateDirectory=wafbot-ui
+StateDirectoryMode=0700
 ExecStart=$REPO_DIR/node_modules/.bin/tsx $REPO_DIR/server.ts
 Restart=always
 RestartSec=3

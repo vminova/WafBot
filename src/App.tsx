@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
-  FileCode2,
   FlaskConical,
   KeyRound,
   Lock,
@@ -12,21 +11,19 @@ import {
   Play,
   Radar,
   Shield,
-  ShieldAlert,
   Sun,
   Unlock,
   X,
 } from 'lucide-react';
 import { AccessControlView } from './components/AccessControlView.tsx';
-import { AuditView } from './components/AuditView.tsx';
 import { CertificatesView } from './components/CertificatesView.tsx';
 import { CveRadarView, type CveMonitorSnapshot } from './components/CveRadarView.tsx';
-import { DeployConfigView } from './components/DeployConfigView.tsx';
 import { NetworkTopologyCard } from './components/NetworkTopologyCard.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { SimulatorView } from './components/SimulatorView.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { apiFetch, clearCsrfToken, setCsrfToken } from './lib/apiClient.ts';
+import type { AiConfigSnapshot, AiSelection } from './types/ai.ts';
 import type { DynamicPatchRule, WafConfig, WafTelemetryState } from './types/waf.ts';
 
 type NavTab =
@@ -35,9 +32,7 @@ type NavTab =
   | 'cve'
   | 'simulator'
   | 'topology'
-  | 'certs'
-  | 'deploy'
-  | 'audit';
+  | 'certs';
 
 interface NavGroup {
   section: string;
@@ -60,12 +55,10 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
-    section: 'Infraestrutura & Deploy',
+    section: 'Infraestrutura',
     items: [
       { id: 'topology', label: 'Topologia NAT & Drop-in', icon: Network },
       { id: 'certs', label: 'Certificados SSL (.pfx)', icon: KeyRound },
-      { id: 'deploy', label: 'Pacote Deploy v2', icon: FileCode2 },
-      { id: 'audit', label: 'Auditoria do Guia', icon: ShieldAlert },
     ],
   },
 ];
@@ -74,6 +67,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [state, setState] = useState<WafTelemetryState | null>(null);
   const [cveState, setCveState] = useState<CveMonitorSnapshot | null>(null);
+  const [aiConfig, setAiConfig] = useState<AiConfigSnapshot | null>(null);
   const [analyzingCveId, setAnalyzingCveId] = useState<string | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
   const [authReady, setAuthReady] = useState(false);
@@ -97,12 +91,19 @@ export default function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const [wafRes, cveRes] = await Promise.all([apiFetch('/api/waf/state'), apiFetch('/api/cve/state')]);
+      const [wafRes, cveRes, aiRes] = await Promise.all([
+        apiFetch('/api/waf/state'),
+        apiFetch('/api/cve/state'),
+        apiFetch('/api/ai/config'),
+      ]);
       if (!wafRes.ok) throw new Error(`HTTP ${wafRes.status}`);
       const data = (await wafRes.json()) as WafTelemetryState;
       setState(data);
       if (cveRes.ok) {
         setCveState((await cveRes.json()) as CveMonitorSnapshot);
+      }
+      if (aiRes.ok) {
+        setAiConfig((await aiRes.json()) as AiConfigSnapshot);
       }
       setError(null);
     } catch (err) {
@@ -157,6 +158,7 @@ export default function App() {
       setAuthUsername('');
       setState(null);
       setCveState(null);
+      setAiConfig(null);
       setError('A sessão expirou. Inicie sessão novamente.');
     };
     window.addEventListener('wafbot:session-expired', handleSessionExpired);
@@ -197,6 +199,7 @@ export default function App() {
       setAuthUsername('');
       setState(null);
       setCveState(null);
+      setAiConfig(null);
       setError(null);
     }
   };
@@ -267,6 +270,25 @@ export default function App() {
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao atualizar monitorização CVE');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateAiConfig = async (selection: AiSelection) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch('/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(selection),
+      });
+      const data = (await res.json()) as AiConfigSnapshot & { error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setAiConfig(data);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao guardar fornecedor/modelo de IA');
     } finally {
       setBusy(false);
     }
@@ -611,11 +633,13 @@ export default function App() {
               {activeTab === 'cve' && cveState && (
                 <CveRadarView
                   cveState={cveState}
+                  aiConfig={aiConfig}
                   wafState={state}
                   busy={busy}
                   analyzingId={analyzingCveId}
                   onSyncFeeds={handleSyncCveFeeds}
                   onUpdateMonitorConfig={handleUpdateMonitorConfig}
+                  onUpdateAiConfig={handleUpdateAiConfig}
                   onAnalyzeCve={handleAnalyzeCve}
                   onApplyRule={handleApplyDynamicRule}
                   onToggleRule={handleToggleDynamicRule}
@@ -635,14 +659,9 @@ export default function App() {
                 <NetworkTopologyCard
                   config={state.config}
                   onUpdateConfig={handleUpdateConfig}
-                  onNavigateDeploy={() => setActiveTab('deploy')}
                 />
               )}
               {activeTab === 'certs' && <CertificatesView />}
-              {activeTab === 'deploy' && (
-                <DeployConfigView state={state} onUpdateConfig={handleUpdateConfig} />
-              )}
-              {activeTab === 'audit' && <AuditView />}
             </>
           )}
         </main>

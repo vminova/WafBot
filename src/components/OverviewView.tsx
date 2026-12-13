@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Play, ShieldAlert, ShieldCheck, Terminal, Unlock } from 'lucide-react';
+import { ArrowRight, Play, Terminal, Unlock } from 'lucide-react';
 import type { WafTelemetryState } from '../types/waf.ts';
 
 interface OverviewViewProps {
@@ -9,7 +9,7 @@ interface OverviewViewProps {
   onRunWarmup: () => void;
   onToggleShadowMode: (shadowMode: boolean) => void;
   onUnbanIp: (ip: string, allowlist?: boolean) => Promise<void>;
-  onNavigate: (tab: 'audit' | 'simulator' | 'deploy' | 'topology' | 'access') => void;
+  onNavigate: (tab: 'simulator' | 'topology') => void;
 }
 
 function decisionLabel(decision: string): { text: string; className: string } {
@@ -313,7 +313,7 @@ export function OverviewView({
           )}
         </div>
 
-        {/* Coluna lateral: Desbloqueio Rápido, Auditoria & Traps SNMP */}
+        {/* Coluna lateral: Desbloqueio Rápido & Traps SNMP */}
         <div className="space-y-6">
           <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center justify-between">
@@ -389,41 +389,6 @@ export function OverviewView({
           <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Auditoria ao Guia Original
-              </h2>
-              <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              Foram identificadas 9 fragilidades técnicas no código do documento anexo — incluindo 3 falhas críticas
-              de concorrência, dupla contagem em Redis e risco de auto-bloqueio interno.
-            </p>
-            <div className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Severidade Crítica</span>
-                <span className="font-mono font-medium text-red-700 dark:text-red-400">3 correções</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Severidade Alta</span>
-                <span className="font-mono font-medium text-amber-700 dark:text-amber-400">2 correções</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Severidade Média / Baixa</span>
-                <span className="font-mono font-medium text-slate-700 dark:text-slate-300">4 correções</span>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('audit')}
-              className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
-            >
-              Ver Relatório & Código Corrigido
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
                 Alertas SNMP ({traps.length})
               </h2>
               <Terminal className="h-4 w-4 text-slate-500" />
@@ -449,21 +414,13 @@ export function OverviewView({
                 ))}
               </div>
             )}
-            <div className="mt-4 grid grid-cols-2 gap-2">
+            <div className="mt-4">
               <button
                 type="button"
                 onClick={() => onNavigate('topology')}
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
               >
                 Esquema NAT
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('deploy')}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                Deploy v2
               </button>
             </div>
           </div>

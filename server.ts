@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -17,6 +18,13 @@ import {
   listCertificates,
   type PfxUploadItem,
 } from './src/lib/certManager.ts';
+import {
+  getAiProvidersWithKeys,
+  getDefaultAiSelection,
+  isAiSelectionConfigured,
+  isValidAiSelection,
+} from './src/lib/aiProvider.ts';
+import type { AiSelection } from './src/types/ai.ts';
 import type { CveAdvisoryItem, DynamicPatchRule, WafConfig } from './src/types/waf.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -89,6 +97,45 @@ const cveMonitorState: {
   errors: [],
 };
 
+const AI_SELECTION_PATH =
+  process.env.WAFBOT_AI_SELECTION_PATH?.trim() || '/var/lib/wafbot-ui/ai-selection.json';
+
+function loadAiSelection(): AiSelection {
+  try {
+    const stored = JSON.parse(fs.readFileSync(AI_SELECTION_PATH, 'utf8')) as unknown;
+    if (isValidAiSelection(stored) && isAiSelectionConfigured(stored)) return stored;
+  } catch {
+  }
+
+  const configuredProvider = getAiProvidersWithKeys()[0];
+  if (configuredProvider?.models[0]) {
+    return { provider: configuredProvider.id, model: configuredProvider.models[0].id };
+  }
+  return getDefaultAiSelection();
+}
+
+function saveAiSelection(selection: AiSelection): void {
+  const directory = path.dirname(AI_SELECTION_PATH);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporaryPath = `${AI_SELECTION_PATH}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(temporaryPath, JSON.stringify(selection), {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    fs.renameSync(temporaryPath, AI_SELECTION_PATH);
+  } catch (error) {
+    try {
+      fs.unlinkSync(temporaryPath);
+    } catch {
+    }
+    throw error;
+  }
+}
+
+let selectedAi = loadAiSelection();
+
 async function syncCveCatalog() {
   const feed = await fetchLiveCveFeeds();
   const existingMap = new Map(cveMonitorState.items.map((item) => [item.id, item]));
@@ -122,11 +169,12 @@ setInterval(() => {
     try {
       await syncCveCatalog();
       const firstUnanalyzed = cveMonitorState.items.find((i) => i.coverageStatus === 'UNANALYZED');
-      if (firstUnanalyzed && process.env.GEMINI_API_KEY) {
+      if (firstUnanalyzed && isAiSelectionConfigured(selectedAi)) {
         const { analyzedCve, appliedRule } = await analyzeCveAndSynthesizePatch({
           cve: firstUnanalyzed,
           activeRules: engine.getActiveRuleIds(),
           autoApply: cveMonitorState.autoApplyPatches,
+          selection: selectedAi,
         });
         cveMonitorState.items = cveMonitorState.items.map((i) =>
           i.id === analyzedCve.id ? analyzedCve : i
@@ -539,6 +587,31 @@ async function startServer() {
     res.json({ removed, state: engine.getState() });
   });
 
+  app.get('/api/ai/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ selection: selectedAi, providers: getAiProvidersWithKeys() });
+  });
+
+  app.post('/api/ai/config', (req, res) => {
+    if (!isValidAiSelection(req.body)) {
+      res.status(400).json({ error: 'Fornecedor ou modelo de IA inválido.' });
+      return;
+    }
+    if (!isAiSelectionConfigured(req.body)) {
+      res.status(400).json({ error: 'A chave API deste fornecedor não está configurada no servidor.' });
+      return;
+    }
+
+    try {
+      saveAiSelection(req.body);
+      selectedAi = { provider: req.body.provider, model: req.body.model };
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ selection: selectedAi, providers: getAiProvidersWithKeys() });
+    } catch {
+      res.status(500).json({ error: 'Não foi possível guardar a configuração do fornecedor de IA.' });
+    }
+  });
+
   app.get('/api/cve/state', (_req, res) => {
     res.json(cveMonitorState);
   });
@@ -581,6 +654,7 @@ async function startServer() {
         cve: target,
         activeRules: engine.getActiveRuleIds(),
         autoApply: cveMonitorState.autoApplyPatches,
+        selection: selectedAi,
       });
 
       if (appliedRule) {
@@ -600,7 +674,7 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Falha na análise CVE com Gemini.',
+        error: err instanceof Error ? err.message : 'Falha na análise CVE com o fornecedor de IA configurado.',
       });
     }
   });

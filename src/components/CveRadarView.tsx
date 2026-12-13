@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Zap,
 } from 'lucide-react';
+import type { AiConfigSnapshot, AiSelection } from '../types/ai.ts';
 import type {
   CveAdvisoryItem,
   CveCoverageStatus,
@@ -27,6 +28,7 @@ export interface CveMonitorSnapshot {
 
 interface CveRadarViewProps {
   cveState: CveMonitorSnapshot;
+  aiConfig: AiConfigSnapshot | null;
   wafState: WafTelemetryState;
   busy: boolean;
   analyzingId: string | null;
@@ -35,6 +37,7 @@ interface CveRadarViewProps {
     autoMonitorEnabled?: boolean;
     autoApplyPatches?: boolean;
   }) => Promise<void>;
+  onUpdateAiConfig: (selection: AiSelection) => Promise<void>;
   onAnalyzeCve: (cveId: string) => Promise<void>;
   onApplyRule: (rule: DynamicPatchRule) => Promise<void>;
   onToggleRule: (ruleId: string, enabled: boolean) => Promise<void>;
@@ -64,11 +67,13 @@ function coverageLabel(status: CveCoverageStatus): { text: string; cls: string }
 
 export function CveRadarView({
   cveState,
+  aiConfig,
   wafState,
   busy,
   analyzingId,
   onSyncFeeds,
   onUpdateMonitorConfig,
+  onUpdateAiConfig,
   onAnalyzeCve,
   onApplyRule,
   onToggleRule,
@@ -78,6 +83,9 @@ export function CveRadarView({
   const [filter, setFilter] = useState<'ALL' | 'UNANALYZED' | 'PATCHED' | 'COVERED'>('ALL');
   const [selectedId, setSelectedId] = useState<string>(cveState.items[0]?.id ?? '');
   const [testOutcome, setTestOutcome] = useState<string | null>(null);
+  const selectedProvider = aiConfig?.providers.find(
+    (provider) => provider.id === aiConfig.selection.provider
+  );
 
   const filteredItems = useMemo(() => {
     return cveState.items.filter((item) => {
@@ -195,6 +203,65 @@ export function CveRadarView({
               Analisar
             </button>
           </form>
+        </div>
+
+        <div className="mt-5 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Fornecedor e modelo de IA</h2>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                A escolha aplica-se às análises manuais e automáticas. As chaves ficam no servidor; o fornecedor pode cobrar pela utilização da API.
+              </p>
+            </div>
+            {selectedProvider && aiConfig ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:min-w-[22rem]">
+                <label className="grid gap-1 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Fornecedor
+                  <select
+                    aria-label="Fornecedor de IA"
+                    value={aiConfig.selection.provider}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const provider = aiConfig.providers.find((item) => item.id === event.target.value);
+                      if (provider?.models[0]) {
+                        void onUpdateAiConfig({ provider: provider.id, model: provider.models[0].id });
+                      }
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    {aiConfig.providers.map((provider) => (
+                      <option key={provider.id} value={provider.id}>{provider.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="grid gap-1 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Modelo
+                  <select
+                    aria-label="Modelo de IA"
+                    value={aiConfig.selection.model}
+                    disabled={busy}
+                    onChange={(event) =>
+                      void onUpdateAiConfig({
+                        provider: aiConfig.selection.provider,
+                        model: event.target.value,
+                      })
+                    }
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    {selectedProvider.models.map((model) => (
+                      <option key={model.id} value={model.id}>{model.label}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            ) : (
+              <p className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                {aiConfig
+                  ? 'Nenhuma chave API de IA está configurada no serviço.'
+                  : 'A carregar fornecedores disponíveis...'}
+              </p>
+            )}
+          </div>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400 font-mono tabular-nums">
