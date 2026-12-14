@@ -47,12 +47,12 @@ export const DEFAULT_WAF_CONFIG: WafConfig = {
   maxPfsenseAliasIps: 1500,
   failOpenOnTimeout: false,
   engineTimeoutMs: 350,
-  internalProxyVerifyTls: false,
-  internalCaPath: '/etc/ai-waf/certs/internal-ca.pem',
+  internalProxyVerifyTls: true,
+  internalCaPath: '/etc/ssl/certs/ca-certificates.crt',
   domainPolicies: [],
   nginxRateLimitRps: 30,
   nginxMaxBodyMb: 16,
-  internalSecretToken: 'waf_internal_9f4b8c2a1d7e',
+  internalSecretToken: '',
   crowdsecEnabled: false,
   crowdsecLapiUrl: 'http://127.0.0.1:8080',
   crowdsecSyncSeconds: 15,
@@ -538,13 +538,28 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   return reserved.some((cidr) => isIpInCidr(ip, cidr));
 }
 
+export function normalizeDomainPolicyPath(url: string): string | null {
+  const rawPath = (url || '/').split('?', 1)[0] || '/';
+  if (!rawPath.startsWith('/') || rawPath.length > 4096 || /%(?:2f|5c)/i.test(rawPath)) return null;
+  if (/%(?![0-9a-f]{2})/i.test(rawPath)) return null;
+  try {
+    const decodedPath = decodeURIComponent(rawPath);
+    if (decodedPath.includes('%') || /[\\?#\u0000-\u001f\u007f]/.test(decodedPath)) return null;
+    if (decodedPath.includes('//') || decodedPath.split('/').some((segment) => segment === '.' || segment === '..')) return null;
+    return decodedPath.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export function matchDomainPolicy(
   host: string,
   url: string,
   policies: DomainPolicyOverride[] = []
 ): DomainPolicyOverride | null {
   const hostname = (host || '').trim().toLowerCase().split(':')[0] ?? '';
-  const reqPath = ((url || '/').split('?')[0] || '/').toLowerCase();
+  const reqPath = normalizeDomainPolicyPath(url);
+  if (!reqPath) return null;
   let bestPolicy: DomainPolicyOverride | null = null;
   let bestDomainScore = -1;
   let bestPrefixLen = -1;
@@ -567,7 +582,8 @@ export function matchDomainPolicy(
     }
     if (domainScore < 0) continue;
 
-    const prefix = (policy.pathPrefix.trim() || '/').toLowerCase();
+    const prefix = normalizeDomainPolicyPath(policy.pathPrefix.trim() || '/');
+    if (!prefix) continue;
     const pathMatches =
       prefix === '/' ||
       reqPath === prefix ||

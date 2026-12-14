@@ -9,6 +9,8 @@ import type { WafConfig } from '../src/types/waf.ts';
 const targetDir = path.resolve(process.argv[2] || '/opt/wafbot');
 const overrideConfigPath = path.join(targetDir, 'wafbot.config.json');
 const environmentPath = path.join(targetDir, '.env');
+const internalSecretPath = path.join(targetDir, '.internal-secret.env');
+fs.mkdirSync(targetDir, { recursive: true, mode: 0o750 });
 
 let config: WafConfig = { ...DEFAULT_WAF_CONFIG };
 if (fs.existsSync(overrideConfigPath)) {
@@ -21,38 +23,37 @@ if (fs.existsSync(overrideConfigPath)) {
     console.warn(`==> Aviso: falha ao ler ${overrideConfigPath}, a usar predefinições.`, err);
   }
 }
+let internalSecret = randomBytes(32).toString('hex');
+let secretFromFile = false;
+if (fs.existsSync(internalSecretPath)) {
+  try {
+    internalSecret = parse(fs.readFileSync(internalSecretPath, 'utf8')).INTERNAL_SECRET?.trim() || internalSecret;
+    secretFromFile = true;
+  } catch {
+    throw new Error(`Não foi possível ler o segredo interno existente em ${internalSecretPath}.`);
+  }
+}
 if (fs.existsSync(environmentPath)) {
   try {
     const contents = fs.readFileSync(environmentPath, 'utf8');
     const environment = parse(contents);
-    const internalSecret = environment.INTERNAL_SECRET?.trim();
-    if (!internalSecret || internalSecret === DEFAULT_WAF_CONFIG.internalSecretToken) {
-      const replacement = randomBytes(32).toString('hex');
-      const updatedContents = /^INTERNAL_SECRET=.*$/m.test(contents)
-        ? contents.replace(/^INTERNAL_SECRET=.*$/gm, `INTERNAL_SECRET=${replacement}`)
-        : `${contents.trimEnd()}\nINTERNAL_SECRET=${replacement}\n`;
+    if (!secretFromFile) internalSecret = environment.INTERNAL_SECRET?.trim() || internalSecret;
+    const withoutSecret = contents.replace(/^INTERNAL_SECRET=.*(?:\r?\n|$)/gm, '');
+    if (withoutSecret !== contents) {
       const temporaryPath = `${environmentPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      try {
-        fs.writeFileSync(temporaryPath, updatedContents, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-        fs.renameSync(temporaryPath, environmentPath);
-      } catch (error) {
-        try {
-          fs.unlinkSync(temporaryPath);
-        } catch {
-        }
-        throw error;
-      }
-      config.internalSecretToken = replacement;
-    } else {
-      config.internalSecretToken = internalSecret;
+      fs.writeFileSync(temporaryPath, withoutSecret, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      fs.renameSync(temporaryPath, environmentPath);
     }
     fs.chmodSync(environmentPath, 0o600);
   } catch {
-    throw new Error(`Não foi possível preservar INTERNAL_SECRET de ${environmentPath}.`);
+    throw new Error(`Não foi possível migrar INTERNAL_SECRET de ${environmentPath}.`);
   }
-} else {
-  config.internalSecretToken = randomBytes(32).toString('hex');
 }
+config.internalSecretToken = internalSecret;
+const secretTemporaryPath = `${internalSecretPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+fs.writeFileSync(secretTemporaryPath, `INTERNAL_SECRET=${internalSecret}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+fs.renameSync(secretTemporaryPath, internalSecretPath);
+fs.chmodSync(internalSecretPath, 0o600);
 
 const files = generateWafbotBundle(config);
 const executables = new Set([

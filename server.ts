@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import express from 'express';
-import { parse } from 'dotenv';
 import path from 'node:path';
 import fs from 'node:fs';
 import { isIP } from 'node:net';
@@ -9,8 +8,7 @@ import { createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } fr
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { DEFAULT_WAF_CONFIG, WafbotEngine, validateRuleAgainstSandbox } from './src/lib/wafEngine.ts';
-import { generateWafbotBundle } from './src/lib/bundleGenerator.ts';
+import { DEFAULT_WAF_CONFIG, WafbotEngine, normalizeDomainPolicyPath, validateRuleAgainstSandbox } from './src/lib/wafEngine.ts';
 import { readRecord, recordHistory, writeRecord, deleteRecord } from './src/lib/persistence.ts';
 import {
   applyProductionConfig,
@@ -66,7 +64,7 @@ function loadExportedWafConfig(): Partial<WafConfig> {
   }
 }
 const persistedWafConfig = persistedWafConfigRecord ?? loadExportedWafConfig();
-const engine = new WafbotEngine({ ...DEFAULT_WAF_CONFIG, ...persistedWafConfig });
+const engine = new WafbotEngine({ ...DEFAULT_WAF_CONFIG, ...persistedWafConfig, internalProxyVerifyTls: true });
 const persistedDynamicRulesRecord = readRecord<DynamicPatchRule[] | null>('waf.dynamic_rules', null);
 const persistedDynamicRules = persistedDynamicRulesRecord ?? [];
 for (const rule of persistedDynamicRules) engine.upsertDynamicRule(rule);
@@ -341,6 +339,7 @@ function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
   if (safe.snmpPort !== undefined && (safe.snmpPort < 1 || safe.snmpPort > 65535)) return null;
   if (safe.maxPfsenseAliasIps !== undefined && (!Number.isInteger(safe.maxPfsenseAliasIps) || safe.maxPfsenseAliasIps < 100 || safe.maxPfsenseAliasIps > 20000)) return null;
   if (safe.engineTimeoutMs !== undefined && (!Number.isInteger(safe.engineTimeoutMs) || safe.engineTimeoutMs < 100 || safe.engineTimeoutMs > 2000)) return null;
+  if (safe.internalProxyVerifyTls === false) return null;
   if (safe.internalCaPath !== undefined && (safe.internalCaPath.length > 256 || !/^\/[a-zA-Z0-9._/-]+$/.test(safe.internalCaPath))) return null;
   if (safe.domainPolicies !== undefined) {
     if (!Array.isArray(safe.domainPolicies) || safe.domainPolicies.length > 64) return null;
@@ -350,9 +349,10 @@ function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
       if (!item || typeof item !== 'object') return null;
       const pattern = typeof item.domainPattern === 'string' ? item.domainPattern.trim().toLowerCase() : '';
       const prefix = typeof item.pathPrefix === 'string' ? item.pathPrefix.trim() || '/' : '/';
+      const normalizedPrefix = normalizeDomainPolicyPath(prefix);
       const mode = typeof item.mode === 'string' ? item.mode : 'inherit';
       if (!pattern || pattern.length > 253 || !/^(\*|\*\.[a-z0-9.-]+|[a-z0-9.-]+)$/.test(pattern)) return null;
-      if (!prefix.startsWith('/') || prefix.length > 256) return null;
+      if (!normalizedPrefix || prefix.length > 256) return null;
       if (!validModes.has(mode)) return null;
       let blockThreshold: number | undefined = undefined;
       if (item.blockThreshold !== undefined && item.blockThreshold !== null) {
@@ -364,7 +364,7 @@ function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
       normalizedPolicies.push({
         id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : randomBytes(4).toString('hex'),
         domainPattern: pattern,
-        pathPrefix: prefix,
+        pathPrefix: normalizedPrefix,
         mode: mode as 'inherit' | 'shadow' | 'block' | 'bypass_ml',
         ...(blockThreshold !== undefined ? { blockThreshold } : {}),
         enabled: item.enabled !== false,
@@ -409,72 +409,35 @@ function topologyOnly(config: Partial<WafConfig>): Partial<WafConfig> {
   ) as Partial<WafConfig>;
 }
 
-function writeFileAtomic(filePath: string, content: string, mode = 0o644): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o755 });
-  const temporaryPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(temporaryPath, content, { encoding: 'utf8', mode });
-  fs.renameSync(temporaryPath, filePath);
-}
-
-function restoreFile(filePath: string, content: string | null): void {
-  if (content === null) {
-    fs.rmSync(filePath, { force: true });
-    return;
-  }
-  writeFileAtomic(filePath, content);
-}
-
 function applyTopologyBundle(config: WafConfig): void {
-  const wafDir = process.env.WAFBOT_WAF_DIR || '/opt/wafbot';
-  const envPath = path.join(wafDir, '.env');
-  const environment = parse(fs.readFileSync(envPath, 'utf8'));
-  const internalSecret = environment.INTERNAL_SECRET || process.env.INTERNAL_SECRET || '';
-  if (Buffer.byteLength(internalSecret) < 32) {
-    throw new Error('INTERNAL_SECRET ausente ou inferior a 32 bytes; OpenResty não foi alterado.');
-  }
-
-  const bundleConfig = {
-    ...config,
-    internalSecretToken: internalSecret,
-    snmpCommunity: environment.SNMP_COMMUNITY || config.snmpCommunity,
-  };
-  const bundleFiles = generateWafbotBundle(bundleConfig, engine.getDynamicRules());
-  const nginxConfig = bundleFiles.find((file) => file.path === 'nginx/nginx.conf')?.content;
-  const wafLua = bundleFiles.find((file) => file.path === 'nginx/waf.lua')?.content;
-  if (!nginxConfig || !wafLua) throw new Error('Não foi possível gerar a configuração do OpenResty.');
-
-  const bundleConfigPath = path.join(wafDir, 'nginx/nginx.conf');
-  const wafLuaPath = path.join(wafDir, 'nginx/waf.lua');
-  const savedConfigPath = path.join(wafDir, 'wafbot.config.json');
-  const activeConfigPath = process.env.WAFBOT_OPENRESTY_CONFIG || '/usr/local/openresty/nginx/conf/nginx.conf';
-  const paths = [bundleConfigPath, wafLuaPath, activeConfigPath, savedConfigPath];
-  const previousContents = paths.map((filePath) => fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null);
-  const backupRoot = process.env.WAFBOT_BACKUP_DIR || '/var/backups/wafbot-updates';
-  const backupDirectory = path.join(backupRoot, `topology-${new Date().toISOString().replace(/[:.]/g, '-')}`);
-  fs.mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
-  paths.forEach((filePath, index) => {
-    if (previousContents[index] !== null) {
-      fs.writeFileSync(path.join(backupDirectory, `${index}.conf`), previousContents[index]!, { mode: 0o600 });
-    }
+  const action = 'topology-apply';
+  const payload = JSON.stringify({
+    config: Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'internalSecretToken' && key !== 'snmpCommunity')),
+    rules: engine.getDynamicRules(),
   });
-
   try {
-    writeFileAtomic(bundleConfigPath, nginxConfig);
-    writeFileAtomic(wafLuaPath, wafLua);
-    writeFileAtomic(activeConfigPath, nginxConfig);
-    const { internalSecretToken: _internalSecretToken, snmpCommunity: _snmpCommunity, ...savedConfig } = bundleConfig;
-    writeFileAtomic(savedConfigPath, `${JSON.stringify(savedConfig, null, 2)}\n`, 0o600);
-    execFileSync('openresty', ['-t'], { stdio: 'pipe', timeout: 15_000 });
-    execFileSync('systemctl', ['reload', 'openresty'], { stdio: 'pipe', timeout: 15_000 });
+    const output = typeof process.getuid === 'function' && process.getuid() === 0
+      ? execFileSync(path.join(__dirname, 'node_modules/.bin/tsx'), [path.join(__dirname, 'scripts/privileged-operations.ts'), action], {
+          input: payload,
+          encoding: 'utf8',
+          maxBuffer: 32 * 1024 * 1024,
+          timeout: 120_000,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+      : execFileSync('/usr/bin/sudo', ['-n', '/usr/local/sbin/wafbot-privileged', action], {
+          input: payload,
+          encoding: 'utf8',
+          maxBuffer: 32 * 1024 * 1024,
+          timeout: 120_000,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+    const result = JSON.parse(output) as { applied?: boolean };
+    if (result.applied !== true) throw new Error('A operação privilegiada não confirmou a aplicação.');
   } catch (error) {
-    paths.forEach((filePath, index) => restoreFile(filePath, previousContents[index]));
-    try {
-      execFileSync('systemctl', ['reload', 'openresty'], { stdio: 'pipe', timeout: 15_000 });
-    } catch {
-    }
-    throw new Error(`Aplicação da topologia falhou; configuração anterior restaurada. ${error instanceof Error ? error.message : ''}`);
+    throw new Error(`Aplicação da topologia falhou através do helper privilegiado: ${error instanceof Error ? error.message : 'erro desconhecido'}`);
   }
 }
+
 
 async function commitTopologyConfig(nextConfig: WafConfig, action: string): Promise<WafTelemetryState> {
   const currentConfig = engine.getState().config;
@@ -738,14 +701,16 @@ async function startServer() {
       res.status(429).json({ error: 'Muitas tentativas. Tente novamente mais tarde.' });
       return;
     }
+    const currentAttempts = attempts && attempts.resetAt > now
+      ? attempts
+      : { count: 0, resetAt: now + LOGIN_WINDOW_MS };
+    currentAttempts.count += 1;
+    loginAttempts.set(clientIp, currentAttempts);
 
     const submittedUsername = typeof req.body?.username === 'string' ? req.body.username : '';
     const submittedPassword = typeof req.body?.password === 'string' ? req.body.password : '';
     const passwordMatches = await verifyPassword(submittedPassword, adminPasswordHash);
     if (!safeEqual(submittedUsername, adminUsername) || !passwordMatches) {
-      const current = attempts && attempts.resetAt > now ? attempts : { count: 0, resetAt: now + LOGIN_WINDOW_MS };
-      current.count += 1;
-      loginAttempts.set(clientIp, current);
       res.status(401).json({ error: 'Utilizador ou palavra-passe inválidos.' });
       return;
     }

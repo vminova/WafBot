@@ -27,7 +27,7 @@ export function generateWafbotBundle(
   const domainPoliciesJsonLiteral = JSON.stringify(JSON.stringify(config.domainPolicies ?? []));
   const safeInternalCaPath = /^\/[a-zA-Z0-9._/-]+$/.test(config.internalCaPath || '')
     ? config.internalCaPath
-    : '/etc/ai-waf/certs/internal-ca.pem';
+    : '/etc/ssl/certs/ca-certificates.crt';
   const engineTimeoutMs = Math.max(100, Math.min(2000, Math.round(config.engineTimeoutMs || 350)));
 
   const mainPy = `import asyncio
@@ -64,6 +64,20 @@ from pysnmp.hlapi.v3arch.asyncio import (
 )
 from river import anomaly, compose, preprocessing
 
+async def reject_compressed_response(response: httpx.Response) -> None:
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"", "identity"}:
+        raise RuntimeError("Resposta HTTP comprimida rejeitada por política de segurança")
+
+
+def safe_http_client(**kwargs) -> httpx.AsyncClient:
+    headers = dict(kwargs.pop("headers", {}))
+    headers["Accept-Encoding"] = "identity"
+    hooks = dict(kwargs.pop("event_hooks", {}))
+    hooks["response"] = [reject_compressed_response, *hooks.get("response", [])]
+    return httpx.AsyncClient(headers=headers, event_hooks=hooks, **kwargs)
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("wafbot")
 
@@ -74,7 +88,7 @@ SHADOW_MODE = os.getenv("SHADOW_MODE", "${config.shadowMode ? 'true' : 'false'}"
 MIN_WARMUP_SAMPLES = int(os.getenv("MIN_WARMUP_SAMPLES", "${config.minWarmupSamples}"))
 BAN_TTL_SECONDS = int(os.getenv("BAN_TTL_SECONDS", "${config.banTtlSeconds}"))
 MODEL_PATH = Path(os.getenv("MODEL_PATH", "/var/lib/ai-waf/river_model.pkl"))
-INTERNAL_SECRET = os.getenv("INTERNAL_SECRET", "${config.internalSecretToken}")
+INTERNAL_SECRET = os.getenv("INTERNAL_SECRET", "")
 DYNAMIC_RULES_URL = os.getenv("DYNAMIC_RULES_URL", "").strip() or "http://127.0.0.1:3000/api/waf/rules.json"
 PROTECT_PRIVATE_IPS = os.getenv("PROTECT_PRIVATE_IPS", "${config.protectPrivateIps ? 'true' : 'false'}").lower() == "true"
 ALLOWLIST_CIDRS = [
@@ -321,7 +335,7 @@ async def crowdsec_delete_decision(raw_ip: str) -> bool:
     if not CROWDSEC_ENABLED or not CROWDSEC_LAPI_USER or not CROWDSEC_LAPI_PASSWORD:
         return False
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with safe_http_client(timeout=5.0) as client:
             login = await client.post(
                 f"{CROWDSEC_LAPI_URL}/v1/watchers/login",
                 json={"machine_id": CROWDSEC_LAPI_USER, "password": CROWDSEC_LAPI_PASSWORD},
@@ -368,7 +382,7 @@ async def crowdsec_lapi_sync_loop():
                 await asyncio.sleep(CROWDSEC_SYNC_SECONDS)
                 continue
 
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with safe_http_client(timeout=8.0) as client:
                 res = await client.get(
                     f"{CROWDSEC_LAPI_URL}/v1/decisions/stream",
                     params={"startup": "true" if startup else "false"},
@@ -523,7 +537,7 @@ async def dynamic_rules_sync_loop():
         await ensure_worker_synced(force=False)
         if DYNAMIC_RULES_URL and await acquire_leader_lease("dynamic_rules_sync", 140):
             try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
+                async with safe_http_client(timeout=5.0) as client:
                     res = await client.get(DYNAMIC_RULES_URL, headers={"X-WAF-Secret": INTERNAL_SECRET})
                     if res.status_code == 200:
                         rules = res.json().get("rules", [])
@@ -796,7 +810,7 @@ async def pfsense_batch_flusher():
                 pending = list(await r_client.smembers("pfsense:ban_pending"))[:50]
                 if pending:
                     async with r_client.lock("lock:pfsense_alias", timeout=15):
-                        async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=8.0) as client:
+                        async with safe_http_client(verify=PFSENSE_VERIFY_TLS, timeout=8.0) as client:
                             endpoint = (
                                 f"{PFSENSE_URL}/api/v2/firewall/aliases"
                                 if PFSENSE_API_VERSION == "v2"
@@ -868,7 +882,7 @@ async def sync_pfsense_alias_remove(ips_to_remove: list[str]):
         return False
     async with r_client.lock("lock:pfsense_alias", timeout=10):
         try:
-            async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
+            async with safe_http_client(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
                 endpoint = (
                     f"{PFSENSE_URL}/api/v2/firewall/aliases"
                     if PFSENSE_API_VERSION == "v2"
@@ -935,9 +949,28 @@ class DynamicRulesRequest(BaseModel):
     rules: list[dict]
 
 
+def normalize_domain_policy_path(value: str) -> str | None:
+    raw_path = (str(value or "/").split("?", 1)[0] or "/")
+    if not raw_path.startswith("/") or len(raw_path) > 4096:
+        return None
+    if re.search(r"%(?:2f|5c)", raw_path, re.IGNORECASE) or re.search(r"%(?![0-9a-f]{2})", raw_path, re.IGNORECASE):
+        return None
+    try:
+        decoded = unquote(raw_path, errors="strict")
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if "%" in decoded or "\\\\" in decoded or any(ord(char) < 32 or ord(char) == 127 for char in decoded):
+        return None
+    if "//" in decoded or any(part in {".", ".."} for part in decoded.split("/")):
+        return None
+    return decoded.lower()
+
+
 def match_domain_policy(host: str, url: str) -> dict | None:
     hostname = (host or "").strip().lower().split(":", 1)[0]
-    req_path = ((url or "/").split("?", 1)[0] or "/").lower()
+    req_path = normalize_domain_policy_path(url)
+    if req_path is None:
+        return None
     best_policy = None
     best_domain_score = -1
     best_prefix_len = -1
@@ -962,7 +995,9 @@ def match_domain_policy(host: str, url: str) -> dict | None:
         if domain_score < 0:
             continue
 
-        prefix = (str(policy.get("pathPrefix") or "/").strip() or "/").lower()
+        prefix = normalize_domain_policy_path(str(policy.get("pathPrefix") or "/"))
+        if prefix is None:
+            continue
         path_matches = (
             prefix == "/"
             or req_path == prefix
@@ -1177,7 +1212,7 @@ async def admin_integrations():
                 if PFSENSE_API_VERSION == "v2"
                 else f"{PFSENSE_URL}/api/v1/firewall/alias?name={PFSENSE_ALIAS}"
             )
-            async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
+            async with safe_http_client(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
                 response = await client.get(endpoint, headers=pfsense_headers())
             if response.status_code != 200:
                 pfsense_status = f"http_{response.status_code}"
@@ -1314,10 +1349,11 @@ async def update_runtime_config(req: RuntimeConfig):
                 raise HTTPException(status_code=422, detail="Política por domínio inválida")
             pattern = str(item.get("domainPattern") or "").strip().lower()
             prefix = str(item.get("pathPrefix") or "/").strip() or "/"
+            normalized_prefix = normalize_domain_policy_path(prefix)
             mode = str(item.get("mode") or "inherit")
             if not pattern or len(pattern) > 253 or not re.fullmatch(r"(\*|\*\.[a-z0-9.-]+|[a-z0-9.-]+)", pattern):
                 raise HTTPException(status_code=422, detail="domainPattern inválido")
-            if not prefix.startswith("/") or len(prefix) > 256:
+            if normalized_prefix is None or len(prefix) > 256:
                 raise HTTPException(status_code=422, detail="pathPrefix inválido")
             if mode not in {"inherit", "shadow", "block", "bypass_ml"}:
                 raise HTTPException(status_code=422, detail="Modo de política inválido")
@@ -1329,7 +1365,7 @@ async def update_runtime_config(req: RuntimeConfig):
             sanitized_policies.append({
                 "id": str(item.get("id") or uuid.uuid4().hex[:8])[:64],
                 "domainPattern": pattern,
-                "pathPrefix": prefix,
+                "pathPrefix": normalized_prefix,
                 "mode": mode,
                 "blockThreshold": thr,
                 "enabled": bool(item.get("enabled", True)),
@@ -1445,7 +1481,10 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
         await record_request_result("ALLOW", started_at, req.host, req.backend, event)
         return {"action": "ALLOW", "score": 0.0, "reason": "allowlist"}
 
-    matched_policy = match_domain_policy(req.host, req.url)
+    normalized_path = normalize_domain_policy_path(req.url)
+    if normalized_path is None:
+        raise HTTPException(status_code=400, detail="Caminho de pedido ambíguo ou inválido")
+    matched_policy = match_domain_policy(req.host, normalized_path)
     effective_shadow = (
         True if (matched_policy and matched_policy.get("mode") == "shadow")
         else False if (matched_policy and matched_policy.get("mode") == "block")
@@ -1694,7 +1733,7 @@ local redis = require 'resty.redis'
 local cjson = require 'cjson.safe'
 local _M = {}
 
-local WAF_SECRET = '${config.internalSecretToken}'
+local WAF_SECRET = os.getenv('INTERNAL_SECRET') or ''
 local ENGINE_TIMEOUT_MS = ${engineTimeoutMs}
 local DEFAULT_SHADOW_MODE = ${config.shadowMode ? 'true' : 'false'}
 local DEFAULT_FAIL_OPEN = ${config.failOpenOnTimeout ? 'true' : 'false'}
@@ -2046,15 +2085,10 @@ return _M
 
   const buildBackendSslDirectives = (protocol: 'http' | 'https'): string => {
     if (protocol !== 'https') return '';
-    if (config.internalProxyVerifyTls) {
-      return `            proxy_ssl_server_name on;
+    return `            proxy_ssl_server_name on;
             proxy_ssl_verify on;
             proxy_ssl_verify_depth 2;
             proxy_ssl_trusted_certificate ${safeInternalCaPath};
-`;
-    }
-    return `            proxy_ssl_server_name on;
-            proxy_ssl_verify off;
 `;
   };
 
@@ -2114,6 +2148,8 @@ ${backend2SslDirectives}            proxy_http_version 1.1;
     : '';
 
   const nginxConf = `worker_processes auto;
+user www-data wafbot-openresty;
+env INTERNAL_SECRET;
 events { worker_connections 4096; }
 
 http {
@@ -2143,6 +2179,7 @@ http {
 
     # Proteção anti-flood & anti-Slowloris antes da camada Python
     limit_req_zone $binary_remote_addr zone=waf_rl:10m rate=${config.nginxRateLimitRps}r/s;
+    limit_req_zone $binary_remote_addr zone=admin_auth:10m rate=5r/m;
     limit_conn_zone $binary_remote_addr zone=waf_conn:10m;
     limit_req_status 429;
     limit_conn_status 429;
@@ -2230,6 +2267,16 @@ ${secondListenerBlock}
         allow 127.0.0.1;
         deny all;
 
+        location = /api/auth/login {
+            limit_req zone=admin_auth burst=2 nodelay;
+            proxy_pass http://127.0.0.1:3000;
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+        }
+
         location / {
             proxy_pass http://127.0.0.1:3000;
             proxy_http_version 1.1;
@@ -2268,7 +2315,7 @@ SHADOW_MODE=${config.shadowMode ? 'true' : 'false'}
 MIN_WARMUP_SAMPLES=${config.minWarmupSamples}
 BAN_TTL_SECONDS=${config.banTtlSeconds}
 MODEL_PATH=/var/lib/ai-waf/river_model.pkl
-INTERNAL_SECRET=${config.internalSecretToken}
+INTERNAL_SECRET=
 UVICORN_WORKERS=2
 # URL de sincronização de virtual patches CVE do Radar WafBot
 DYNAMIC_RULES_URL=http://127.0.0.1:3000/api/waf/rules.json
@@ -2294,7 +2341,7 @@ PFSENSE_VERIFY_TLS=${config.pfsenseVerifyTls ? 'true' : 'false'}
 MAX_PFSENSE_ALIAS_IPS=${config.maxPfsenseAliasIps}
 WAF_FAIL_OPEN=${config.failOpenOnTimeout ? 'true' : 'false'}
 WAF_ENGINE_TIMEOUT_MS=${engineTimeoutMs}
-INTERNAL_PROXY_VERIFY_TLS=${config.internalProxyVerifyTls ? 'true' : 'false'}
+INTERNAL_PROXY_VERIFY_TLS=true
 INTERNAL_CA_PATH=${safeInternalCaPath}
 
 # CrowdSec Unificado (LAPI + Community Blocklist + WafBot Bouncer)
@@ -2319,20 +2366,27 @@ fi
 
 if ! command -v openresty &> /dev/null; then
     echo "==> Primeira instalação detetada. A instalar dependências..."
-    apt-get update && apt-get install -y curl gnupg ca-certificates lsb-release git python3-venv python3-pip redis-server certbot openssl
+    apt-get update && apt-get install -y curl gnupg ca-certificates lsb-release git python3-venv python3-pip redis-server certbot openssl sudo
     curl -fsSL https://openresty.org/package/pubkey.gpg | gpg --dearmor -o /usr/share/keyrings/openresty.gpg
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/openresty.gpg] http://openresty.org/package/ubuntu $(lsb_release -sc) main" > /etc/apt/sources.list.d/openresty.list
     apt-get update && apt-get install -y openresty
     opm get ledgetech/lua-resty-http
     mkdir -p /var/www/certbot /etc/ai-waf/certs/domains
+    groupadd --force wafbot-openresty
+    usermod -a -G wafbot-openresty www-data
     python3 -m venv venv
     systemctl enable --now redis-server
 fi
 
-# Cria utilizador dedicado sem privilégios e diretório persistente do modelo
+groupadd --force wafbot-openresty
+if ! getent group wafbot-ui >/dev/null; then
+    groupadd wafbot-ui
+fi
 if ! id -u aiwaf &> /dev/null; then
     useradd --system --no-create-home --shell /usr/sbin/nologin aiwaf
 fi
+usermod -a -G wafbot-openresty aiwaf
+usermod -a -G wafbot-openresty www-data
 mkdir -p /var/lib/ai-waf /etc/ai-waf/certs/domains /var/www/certbot
 chown -R aiwaf:aiwaf /var/lib/ai-waf
 
@@ -2347,6 +2401,25 @@ fi
 set -a
 source "$DIR/.env"
 set +a
+
+if [ ! -s "$DIR/.internal-secret.env" ]; then
+    INTERNAL_SECRET="\${INTERNAL_SECRET:-$(openssl rand -hex 32)}"
+    printf 'INTERNAL_SECRET=%s\\n' "$INTERNAL_SECRET" > "$DIR/.internal-secret.env"
+fi
+chmod 600 "$DIR/.internal-secret.env"
+if grep -q '^INTERNAL_SECRET=' "$DIR/.env"; then
+    sed -i '/^INTERNAL_SECRET=/d' "$DIR/.env"
+    chmod 600 "$DIR/.env"
+fi
+set -a
+source "$DIR/.internal-secret.env"
+set +a
+if [ "\${#INTERNAL_SECRET}" -lt 32 ]; then
+    echo "ERRO: INTERNAL_SECRET deve conter pelo menos 32 caracteres."
+    exit 1
+fi
+chown root:wafbot-ui "$DIR/.internal-secret.env"
+chmod 640 "$DIR/.internal-secret.env"
 
 ensure_env_key() {
     local key="$1"
@@ -2422,6 +2495,7 @@ User=aiwaf
 Group=aiwaf
 WorkingDirectory=$DIR/app
 EnvironmentFile=$DIR/.env
+EnvironmentFile=$DIR/.internal-secret.env
 ExecStart=$DIR/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --workers \${UVICORN_WORKERS:-2}
 Restart=always
 RestartSec=3
@@ -2441,7 +2515,8 @@ if [ ! -f "/etc/ai-waf/certs/fullchain.pem" ] || [ ! -f "/etc/ai-waf/certs/privk
       -keyout /etc/ai-waf/certs/privkey.pem \\
       -out /etc/ai-waf/certs/fullchain.pem \\
       -subj "/CN=$DOMAIN" 2>/dev/null
-    chmod 600 /etc/ai-waf/certs/privkey.pem
+    chmod 640 /etc/ai-waf/certs/privkey.pem
+    chown root:wafbot-openresty /etc/ai-waf/certs/privkey.pem
     echo "    [DICA] Importe os ~20 certificados .pfx dos IIS com: ./import_iis_certs.sh /pasta/pfx/"
 fi
 
@@ -2462,12 +2537,21 @@ cat << 'LOGROTATE_EOF' > /etc/logrotate.d/wafbot-openresty
 LOGROTATE_EOF
 
 echo "==> A validar e aplicar configuração OpenResty..."
+mkdir -p /etc/systemd/system/openresty.service.d
+cat <<EOF > /etc/systemd/system/openresty.service.d/wafbot-secret.conf
+[Service]
+EnvironmentFile=$DIR/.internal-secret.env
+EOF
+chmod 644 /etc/systemd/system/openresty.service.d/wafbot-secret.conf
+chown -R root:wafbot-openresty /etc/ai-waf/certs
+find /etc/ai-waf/certs -type d -exec chmod 0750 {} +
+find /etc/ai-waf/certs -type f -name 'privkey.pem' -exec chmod 0640 {} +
 cp nginx/nginx.conf /usr/local/openresty/nginx/conf/nginx.conf
 openresty -t
 systemctl daemon-reload
 systemctl enable --now ai-waf openresty
 systemctl restart ai-waf
-systemctl reload openresty
+systemctl restart openresty
 
 echo "==> WafBot by vminova pronto para Drop-in NAT Cutover (Shadow Mode: $SHADOW_MODE | CrowdSec: \${CROWDSEC_ENABLED:-false})"
 echo "    NAT 1 ($WAN_IP_1:$NAT_PORT_1) -> $WAF_VIP_1:$NAT_PORT_1 -> $IIS_1_PROTOCOL://$IIS_IP:$IIS_1_PORT"
@@ -2566,7 +2650,7 @@ redis==5.2.1
 river==0.22.0
 regex==2026.12.10
 pysnmp-lextudio==6.3.0
-httpx==0.28.1
+httpx==0.29.0
 `;
 
   const unbanSh = `#!/bin/bash

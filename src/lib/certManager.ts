@@ -39,6 +39,22 @@ export interface PfxImportResult {
 const PROD_CERTS_ROOT = '/etc/ai-waf/certs';
 const PREVIEW_CERTS_ROOT = path.join(os.tmpdir(), 'wafbot-certs-preview');
 
+function usePrivilegedOperation<T>(action: string, payload: unknown = {}): T | null {
+  if (process.env.NODE_ENV !== 'production' || typeof process.getuid !== 'function' || process.getuid() === 0) return null;
+  try {
+    const output = execFileSync('sudo', ['-n', '/usr/local/sbin/wafbot-privileged', action], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 120_000,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return JSON.parse(output) as T;
+  } catch {
+    throw new Error('A operação privilegiada foi recusada ou falhou.');
+  }
+}
+
 function resolveCertsPaths(): {
   rootDir: string;
   domainsDir: string;
@@ -211,6 +227,8 @@ function runPkcs12(args: string[], password: string): void {
 }
 
 export function listCertificates(): CertInventoryResponse {
+  const privileged = usePrivilegedOperation<CertInventoryResponse>('cert-list');
+  if (privileged) return privileged;
   const { domainsDir, isProductionDir } = resolveCertsPaths();
   const entries = fs.existsSync(domainsDir)
     ? fs.readdirSync(domainsDir, { withFileTypes: true }).filter((d) => d.isDirectory())
@@ -261,6 +279,8 @@ export function listCertificates(): CertInventoryResponse {
 }
 
 export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImportResult {
+  const privileged = usePrivilegedOperation<PfxImportResult>('cert-import', { files, password });
+  if (privileged) return privileged;
   const { rootDir, domainsDir, isProductionDir } = resolveCertsPaths();
   const importedDomains = new Set<string>();
   const errors: Array<{ filename: string; error: string }> = [];
@@ -326,7 +346,7 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
         fs.writeFileSync(path.join(targetDomainDir, 'fullchain.pem'), fullchainContent, 'utf-8');
         fs.writeFileSync(path.join(targetDomainDir, 'privkey.pem'), keyContent, {
           encoding: 'utf-8',
-          mode: 0o600,
+          mode: isProductionDir ? 0o640 : 0o600,
         });
         importedDomains.add(host);
       }
@@ -338,7 +358,7 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
         captureCertificateChange(rootDir, modifiedPaths, fallbackCert);
         captureCertificateChange(rootDir, modifiedPaths, fallbackKey);
         fs.writeFileSync(fallbackCert, fullchainContent, 'utf-8');
-        fs.writeFileSync(fallbackKey, keyContent, { encoding: 'utf-8', mode: 0o600 });
+        fs.writeFileSync(fallbackKey, keyContent, { encoding: 'utf-8', mode: isProductionDir ? 0o640 : 0o600 });
       }
 
       importedFiles += 1;
@@ -357,7 +377,12 @@ export function importPfxBatch(files: PfxUploadItem[], password = ''): PfxImport
 
   const reload =
     isProductionDir && importedDomains.size > 0
-      ? reloadOpenresty()
+      ? (() => {
+          execFileSync('chown', ['-R', 'root:wafbot-openresty', rootDir], { stdio: 'pipe' });
+          execFileSync('find', [rootDir, '-type', 'd', '-exec', 'chmod', '0750', '{}', '+'], { stdio: 'pipe' });
+          execFileSync('find', [rootDir, '-type', 'f', '-name', 'privkey.pem', '-exec', 'chmod', '0640', '{}', '+'], { stdio: 'pipe' });
+          return reloadOpenresty();
+        })()
       : { reloaded: false, message: undefined };
   if (isProductionDir && importedDomains.size > 0 && !reload.reloaded) {
     for (const change of modifiedPaths.reverse()) {
@@ -386,6 +411,12 @@ export function deleteCertificate(sniKey: string): {
   if (!/^[a-z0-9._-]+$/i.test(sniKey) || sniKey.includes('..')) {
     throw new Error('Identificador de domínio inválido.');
   }
+  const privileged = usePrivilegedOperation<{
+    deleted: boolean;
+    openrestyReloaded: boolean;
+    inventory: CertInventoryResponse;
+  }>('cert-delete', { sniKey });
+  if (privileged) return privileged;
   const { rootDir, domainsDir, isProductionDir } = resolveCertsPaths();
   const targetDir = path.join(domainsDir, sniKey);
   if (!fs.existsSync(targetDir)) {

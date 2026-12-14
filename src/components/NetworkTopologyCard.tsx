@@ -387,7 +387,7 @@ export function NetworkTopologyCard({
               </label>
               <input
                 type="text"
-                value={config.internalCaPath ?? '/etc/ai-waf/certs/internal-ca.pem'}
+                value={config.internalCaPath ?? '/etc/ssl/certs/ca-certificates.crt'}
                 onChange={(e) => onUpdateConfig({ internalCaPath: e.target.value })}
                 className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
@@ -397,7 +397,8 @@ export function NetworkTopologyCard({
               <label className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
                 <input
                   type="checkbox"
-                  checked={config.internalProxyVerifyTls ?? false}
+                  checked={config.internalProxyVerifyTls ?? true}
+                  disabled
                   onChange={(e) => onUpdateConfig({ internalProxyVerifyTls: e.target.checked })}
                   className="h-4 w-4 rounded border-slate-300"
                 />
