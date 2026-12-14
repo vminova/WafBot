@@ -46,6 +46,10 @@ export const DEFAULT_WAF_CONFIG: WafConfig = {
   nginxRateLimitRps: 30,
   nginxMaxBodyMb: 16,
   internalSecretToken: 'waf_internal_9f4b8c2a1d7e',
+  crowdsecEnabled: false,
+  crowdsecLapiUrl: 'http://127.0.0.1:8080',
+  crowdsecSyncSeconds: 15,
+  crowdsecBlockOnCapi: true,
 };
 
 export function calcEntropy(text: string): number {
@@ -553,7 +557,8 @@ export class WafbotEngine {
   private rateTimestamps = new Map<string, number[]>();
   private errorTimestamps = new Map<string, number[]>();
   private featureSnapshotCache = new Map<string, { features: WafFeatures; score: number }>();
-  private bans = new Map<string, { reason: string; score: number; bannedAt: number; expiresAt: number }>();
+  private bans = new Map<string, { reason: string; score: number; bannedAt: number; expiresAt: number; source: 'wafbot' | 'crowdsec' }>();
+  private crowdsecSuppressed = new Set<string>();
   private events: WafInspectionEvent[] = [];
   private traps: SnmpTrapEntry[] = [];
   private dynamicRules: DynamicPatchRule[] = [];
@@ -666,6 +671,18 @@ export class WafbotEngine {
     const allowlisted = isAllowlistedIp(ip, this.config);
     const existingBan = this.bans.get(ip);
     const modelReady = this.scorer.getSamplesLearned() >= this.config.minWarmupSamples;
+    const simulatedCrowdsecFeed: Record<string, { origin: 'CAPI' | 'crowdsec'; scenario: string }> = {
+      '185.220.101.42': { origin: 'CAPI', scenario: 'crowdsecurity/http-bad-user-agent' },
+      '91.240.118.172': { origin: 'CAPI', scenario: 'crowdsecurity/http-probing' },
+    };
+    const crowdsecHit =
+      this.config.crowdsecEnabled && !this.crowdsecSuppressed.has(ip)
+        ? simulatedCrowdsecFeed[ip]
+        : undefined;
+    const crowdsecActiveHit =
+      crowdsecHit && (crowdsecHit.origin !== 'CAPI' || this.config.crowdsecBlockOnCapi)
+        ? crowdsecHit
+        : undefined;
 
     let action: ActionDecision = 'ALLOW';
     let reason = 'Tráfego Nominal';
@@ -676,7 +693,25 @@ export class WafbotEngine {
       reason = matches.length > 0 ? 'Allowlist Protegida (Alerta Registado)' : 'IP em Allowlist / Rede Interna';
     } else if (existingBan && !this.config.shadowMode) {
       action = 'BLOCK';
-      reason = `IP Banido no pfSense (${this.config.pfsenseAlias})`;
+      reason = existingBan.source === 'crowdsec'
+        ? existingBan.reason
+        : `IP Banido no pfSense (${this.config.pfsenseAlias})`;
+    } else if (crowdsecActiveHit) {
+      reason = `CrowdSec:${crowdsecActiveHit.origin}:${crowdsecActiveHit.scenario}`;
+      if (this.config.shadowMode) {
+        action = 'SHADOW_ALERT';
+      } else {
+        action = 'BLOCK';
+        if (this.config.pfsenseEnabled) {
+          this.bans.set(ip, {
+            reason,
+            score: 1.0,
+            bannedAt: now,
+            expiresAt: now + this.config.banTtlSeconds * 1000,
+            source: 'crowdsec',
+          });
+        }
+      }
     } else if (finalScore >= this.config.blockThreshold) {
       reason =
         matches.length > 0
@@ -713,6 +748,7 @@ export class WafbotEngine {
             score: finalScore,
             bannedAt: now,
             expiresAt: now + this.config.banTtlSeconds * 1000,
+            source: 'wafbot',
           });
         }
       }
@@ -822,6 +858,9 @@ export class WafbotEngine {
     const removed = this.bans.delete(cleaned);
     this.errorTimestamps.delete(cleaned);
     this.rateTimestamps.delete(cleaned);
+    if (cleaned) {
+      this.crowdsecSuppressed.add(cleaned);
+    }
 
     let allowlisted = false;
     if (addToAllowlist && cleaned) {
@@ -841,6 +880,7 @@ export class WafbotEngine {
     this.errorTimestamps.clear();
     this.featureSnapshotCache.clear();
     this.bans.clear();
+    this.crowdsecSuppressed.clear();
     this.events = [];
     this.traps = [];
     this.totals = { total: 0, allowed: 0, shadow: 0, blocked: 0, latencySum: 0 };
@@ -897,6 +937,7 @@ export class WafbotEngine {
       remainingSeconds: Math.max(0, Math.round((info.expiresAt - now) / 1000)),
       pfsenseAlias: this.config.pfsenseAlias,
       apiVersion: this.config.pfsenseApiVersion,
+      source: info.source,
     }));
 
     return {

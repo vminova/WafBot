@@ -36,6 +36,15 @@ interface IntegrationSnapshot {
     redis: string;
     openresty: string;
     pfsense: string;
+    crowdsec: {
+      status: string;
+      lapiUrl: string;
+      activeDecisions: number;
+      localDecisions: number;
+      capiDecisions: number;
+      lastSyncAt: string | null;
+      error: string | null;
+    };
     dynamicRules: { configured: boolean; lastSuccessAt: string | null; error: string | null };
     cveFeeds: { cisa: boolean; nvd: boolean; lastSync: string | null };
     ai: { configuredProviders: Array<{ id: string; label: string }>; usage: { dailyAnalyses: number; dailyLimit: number | null; monthlyAnalyses: number; monthlyLimit: number | null } };
@@ -46,7 +55,7 @@ function integrationLabel(value: string): string {
   const labels: Record<string, string> = {
     ok: 'Ativo', inactive: 'Inativo', unavailable: 'Indisponível', simulation: 'Simulação',
     not_applicable: 'Não aplicável', unknown: 'Desconhecido', missing_credentials: 'Credenciais em falta',
-    alias_missing: 'Alias não encontrado', disabled: 'Desativado',
+    alias_missing: 'Alias não encontrado', disabled: 'Desativado', initializing: 'A inicializar',
   };
   return labels[value] ?? value;
 }
@@ -293,9 +302,16 @@ export function OverviewView({
               <span>Redis: <strong>{integrationLabel(integrations.services.redis)}</strong></span>
               <span>OpenResty: <strong>{integrationLabel(integrations.services.openresty)}</strong></span>
               <span>pfSense: <strong>{integrationLabel(integrations.services.pfsense)}</strong></span>
+              <span>
+                CrowdSec: <strong>{integrationLabel(integrations.services.crowdsec?.status ?? 'disabled')}</strong>
+              </span>
             </div>
           </div>
           <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t border-slate-100 pt-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <span>
+              CrowdSec LAPI/CAPI: {integrations.services.crowdsec?.activeDecisions ?? 0} IPs ({integrations.services.crowdsec?.localDecisions ?? 0} locais · {integrations.services.crowdsec?.capiDecisions ?? 0} CAPI)
+              {integrations.services.crowdsec?.lastSyncAt ? ` · sync ${new Date(integrations.services.crowdsec.lastSyncAt).toLocaleTimeString('pt-PT')}` : ''}
+            </span>
             <span>Regras CVE: {integrations.services.dynamicRules.configured ? `configuradas${integrations.services.dynamicRules.lastSuccessAt ? ` · última sync ${new Date(integrations.services.dynamicRules.lastSuccessAt).toLocaleTimeString('pt-PT')}` : ' · à espera da primeira sync'}` : 'URL não configurada'}</span>
             <span>Feeds CISA/NVD: {integrations.services.cveFeeds.cisa ? 'CISA OK' : 'CISA indisponível'} / {integrations.services.cveFeeds.nvd ? 'NVD OK' : 'NVD indisponível'}</span>
             <span>Chaves IA configuradas: {integrations.services.ai.configuredProviders.map((provider) => provider.label).join(', ') || 'nenhuma'}</span>
@@ -446,7 +462,7 @@ export function OverviewView({
                 Registo de Inspeção em Tempo Real
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Últimos pedidos avaliados pelo motor híbrido (River + Evasão IIS)
+                Últimos pedidos avaliados pelo motor híbrido (River + Evasão IIS + CrowdSec)
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -593,9 +609,14 @@ export function OverviewView({
                 <div className="mt-2 divide-y divide-slate-100 dark:divide-slate-800">
                   {bans.slice(0, 4).map((ban) => (
                     <div key={ban.ip} className="flex items-center justify-between gap-2 py-2 text-xs">
-                      <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                        {ban.ip}
-                      </span>
+                      <div className="min-w-0">
+                        <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                          {ban.ip}
+                        </span>
+                        <span className="ml-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          {ban.source === 'crowdsec' ? 'CrowdSec' : 'WafBot IA'}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => void onUnbanIp(ban.ip, false).catch(() => undefined)}

@@ -22,8 +22,15 @@ export interface ProductionEngineState {
     avgLatencyMs: number;
     modelReady: boolean;
     activeDynamicRules: number;
+    crowdsecDecisions?: number;
   };
-  bans: Array<{ ip: string; remaining_seconds: number }>;
+  bans: Array<{
+    ip: string;
+    remaining_seconds: number;
+    reason?: string;
+    source?: 'wafbot' | 'crowdsec';
+    score?: number;
+  }>;
   events: WafInspectionEvent[];
   dynamic_rules: DynamicPatchRule[];
   system: {
@@ -39,6 +46,15 @@ export interface ProductionIntegrations {
   engine: string;
   redis: string;
   pfsense: string;
+  crowdsec: {
+    status: string;
+    lapiUrl: string;
+    activeDecisions: number;
+    localDecisions: number;
+    capiDecisions: number;
+    lastSyncAt: string | null;
+    error: string | null;
+  };
   dynamicRules: {
     configured: boolean;
     lastSuccessAt: string | null;
@@ -134,6 +150,9 @@ export async function applyProductionConfig(config: Partial<WafConfig>): Promise
       snmpEnabled: config.snmpEnabled,
       snmpHost: config.snmpHost,
       snmpPort: config.snmpPort,
+      crowdsecEnabled: config.crowdsecEnabled,
+      crowdsecSyncSeconds: config.crowdsecSyncSeconds,
+      crowdsecBlockOnCapi: config.crowdsecBlockOnCapi,
     }),
   });
   if (!payload.applied) throw new Error('O motor não confirmou a aplicação da configuração.');
@@ -152,6 +171,7 @@ export async function unbanProductionIp(ip: string, allowlist: boolean): Promise
   removed: boolean;
   allowlisted: boolean;
   firewall_synced: boolean;
+  crowdsec_synced?: boolean;
 }> {
   return engineRequest('/unban', {
     method: 'POST',

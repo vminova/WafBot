@@ -101,6 +101,14 @@ const PRESETS: PresetScenario[] = [
     body: 'filtro=1 union select password from users',
   },
   {
+    id: 'crowdsec-capi',
+    label: 'IP Reputação CrowdSec CAPI (Scanner)',
+    ip: '185.220.101.42',
+    method: 'GET',
+    url: '/',
+    body: '',
+  },
+  {
     id: 'allowlist-test',
     label: 'Teste Proteção IP Interno',
     ip: '10.10.50.1',

@@ -91,11 +91,23 @@ PFSENSE_TOKEN = os.getenv("PFSENSE_TOKEN", "")
 PFSENSE_ALIAS = os.getenv("PFSENSE_ALIAS", "${config.pfsenseAlias}")
 PFSENSE_VERIFY_TLS = os.getenv("PFSENSE_VERIFY_TLS", "${config.pfsenseVerifyTls ? 'true' : 'false'}").lower() == "true"
 
+# CrowdSec Unificado (LAPI + CAPI)
+CROWDSEC_ENABLED = os.getenv("CROWDSEC_ENABLED", "${config.crowdsecEnabled ? 'true' : 'false'}").lower() == "true"
+CROWDSEC_LAPI_URL = os.getenv("CROWDSEC_LAPI_URL", "${config.crowdsecLapiUrl}").rstrip("/")
+CROWDSEC_BOUNCER_KEY = os.getenv("CROWDSEC_BOUNCER_KEY", "").strip()
+CROWDSEC_LAPI_USER = os.getenv("CROWDSEC_LAPI_USER", "").strip()
+CROWDSEC_LAPI_PASSWORD = os.getenv("CROWDSEC_LAPI_PASSWORD", "").strip()
+CROWDSEC_SYNC_SECONDS = max(5, min(300, int(os.getenv("CROWDSEC_SYNC_SECONDS", "${config.crowdsecSyncSeconds}"))))
+CROWDSEC_BLOCK_ON_CAPI = os.getenv("CROWDSEC_BLOCK_ON_CAPI", "${config.crowdsecBlockOnCapi ? 'true' : 'false'}").lower() == "true"
+
 r_client = redis.from_url(REDIS_URL, decode_responses=True)
 snmp_engine = SnmpEngine()
 samples_seen = 0
 last_dynamic_rules_sync = None
 dynamic_rules_sync_error = None
+crowdsec_last_sync = None
+crowdsec_sync_error = None
+crowdsec_decisions_cache = {"total": 0, "local": 0, "capi": 0}
 
 
 def load_or_init_model():
@@ -145,12 +157,236 @@ async def unban_scheduler():
                 if removed:
                     pipe = r_client.pipeline()
                     pipe.zrem("pfsense:ban_expiries", *expired)
+                    pipe.hdel("waf:ban_meta", *expired)
                     for ip in expired:
                         pipe.delete(f"banned:{ip}")
                     await pipe.execute()
         except Exception as exc:
             logger.error("Erro no scheduler de desbloqueio: %s", exc)
         await asyncio.sleep(30)
+
+
+def parse_crowdsec_duration(raw: str | None) -> int:
+    if not raw or not isinstance(raw, str):
+        return BAN_TTL_SECONDS
+    if raw.startswith("-"):
+        return 0
+    total = 0.0
+    for amount, unit in re.findall(r"(\\d+(?:\\.\\d+)?)(h|m|s)", raw):
+        val = float(amount)
+        if unit == "h":
+            total += val * 3600
+        elif unit == "m":
+            total += val * 60
+        else:
+            total += val
+    return max(1, int(total)) if total > 0 else BAN_TTL_SECONDS
+
+
+def normalize_crowdsec_target(scope: str, value: str) -> tuple[str | None, str | None]:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return None, None
+    try:
+        if scope.lower() == "range" or "/" in cleaned:
+            net = ipaddress.ip_network(cleaned, strict=False)
+            if net.prefixlen == net.max_prefixlen:
+                return str(net.network_address), None
+            return None, str(net)
+        return str(ipaddress.ip_address(cleaned)), None
+    except ValueError:
+        return None, None
+
+
+async def crowdsec_lookup_decision(raw_ip: str) -> dict | None:
+    if not CROWDSEC_ENABLED:
+        return None
+    if await r_client.get(f"crowdsec:suppressed:{raw_ip}"):
+        return None
+    now = time.time()
+    entry_raw = await r_client.hget("crowdsec:bans", raw_ip)
+    if entry_raw:
+        try:
+            entry = json.loads(entry_raw)
+            if float(entry.get("expires_at", 0)) > now:
+                origin = str(entry.get("origin", "crowdsec"))
+                if origin.upper() in {"CAPI", "LISTS"} and not CROWDSEC_BLOCK_ON_CAPI:
+                    return None
+                return entry
+            await r_client.hdel("crowdsec:bans", raw_ip)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            await r_client.hdel("crowdsec:bans", raw_ip)
+
+    if await r_client.hlen("crowdsec:ranges") > 0:
+        try:
+            addr = ipaddress.ip_address(raw_ip.strip())
+        except ValueError:
+            return None
+        ranges = await r_client.hgetall("crowdsec:ranges")
+        expired_cidrs = []
+        matched_entry = None
+        for cidr, raw in ranges.items():
+            try:
+                entry = json.loads(raw)
+                if float(entry.get("expires_at", 0)) <= now:
+                    expired_cidrs.append(cidr)
+                    continue
+                origin = str(entry.get("origin", "crowdsec"))
+                if origin.upper() in {"CAPI", "LISTS"} and not CROWDSEC_BLOCK_ON_CAPI:
+                    continue
+                if addr in ipaddress.ip_network(cidr, strict=False):
+                    matched_entry = entry
+                    break
+            except (TypeError, ValueError, json.JSONDecodeError):
+                expired_cidrs.append(cidr)
+        if expired_cidrs:
+            await r_client.hdel("crowdsec:ranges", *expired_cidrs)
+        return matched_entry
+    return None
+
+
+async def crowdsec_delete_decision(raw_ip: str) -> bool:
+    if not CROWDSEC_ENABLED or not CROWDSEC_LAPI_USER or not CROWDSEC_LAPI_PASSWORD:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            login = await client.post(
+                f"{CROWDSEC_LAPI_URL}/v1/watchers/login",
+                json={"machine_id": CROWDSEC_LAPI_USER, "password": CROWDSEC_LAPI_PASSWORD},
+            )
+            if login.status_code != 200:
+                logger.warning("[CrowdSec Unban] Falha no login LAPI: HTTP %s", login.status_code)
+                return False
+            token = login.json().get("token")
+            if not token:
+                return False
+            res = await client.delete(
+                f"{CROWDSEC_LAPI_URL}/v1/decisions",
+                params={"ip": raw_ip},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            return res.status_code in (200, 204)
+    except Exception as exc:
+        logger.warning("[CrowdSec Unban] Falha ao remover decisão da LAPI: %s", exc)
+        return False
+
+
+async def crowdsec_lapi_sync_loop():
+    global crowdsec_last_sync, crowdsec_sync_error, crowdsec_decisions_cache
+    startup = True
+    while True:
+        if not CROWDSEC_ENABLED or not CROWDSEC_BOUNCER_KEY:
+            startup = True
+            crowdsec_sync_error = None if not CROWDSEC_ENABLED else "missing_credentials"
+            crowdsec_decisions_cache = {"total": 0, "local": 0, "capi": 0}
+            await asyncio.sleep(10)
+            continue
+
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                res = await client.get(
+                    f"{CROWDSEC_LAPI_URL}/v1/decisions/stream",
+                    params={"startup": "true" if startup else "false"},
+                    headers={"X-Api-Key": CROWDSEC_BOUNCER_KEY},
+                )
+            if res.status_code != 200:
+                crowdsec_sync_error = f"http_{res.status_code}"
+                await asyncio.sleep(CROWDSEC_SYNC_SECONDS)
+                continue
+
+            payload = res.json() or {}
+            deleted = payload.get("deleted") or []
+            added = payload.get("new") or []
+            now = time.time()
+
+            pipe = r_client.pipeline()
+            if startup:
+                pipe.delete("crowdsec:bans", "crowdsec:ranges")
+
+            for item in deleted:
+                ip_key, cidr_key = normalize_crowdsec_target(str(item.get("scope", "Ip")), str(item.get("value", "")))
+                if ip_key:
+                    pipe.hdel("crowdsec:bans", ip_key)
+                elif cidr_key:
+                    pipe.hdel("crowdsec:ranges", cidr_key)
+
+            local_bans_to_push = []
+            for item in added:
+                if str(item.get("type", "ban")).lower() != "ban":
+                    continue
+                ttl = parse_crowdsec_duration(item.get("duration"))
+                if ttl <= 0:
+                    continue
+                ip_key, cidr_key = normalize_crowdsec_target(str(item.get("scope", "Ip")), str(item.get("value", "")))
+                origin = str(item.get("origin") or "crowdsec")[:32]
+                scenario = str(item.get("scenario") or "crowdsec-decision")[:128]
+                record = json.dumps({
+                    "origin": origin,
+                    "scenario": scenario,
+                    "expires_at": now + ttl,
+                    "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }, separators=(",", ":"))
+                if ip_key:
+                    if is_protected_ip(ip_key):
+                        continue
+                    pipe.hset("crowdsec:bans", ip_key, record)
+                    if origin.upper() not in {"CAPI", "LISTS"}:
+                        local_bans_to_push.append((ip_key, f"CrowdSec:{origin}:{scenario}"))
+                elif cidr_key:
+                    pipe.hset("crowdsec:ranges", cidr_key, record)
+
+            await pipe.execute()
+
+            all_bans = await r_client.hgetall("crowdsec:bans")
+            all_ranges = await r_client.hgetall("crowdsec:ranges")
+            local_count = 0
+            capi_count = 0
+            expired_ips = []
+            for key, raw in all_bans.items():
+                try:
+                    entry = json.loads(raw)
+                    if float(entry.get("expires_at", 0)) <= now:
+                        expired_ips.append(key)
+                        continue
+                    if str(entry.get("origin", "")).upper() in {"CAPI", "LISTS"}:
+                        capi_count += 1
+                    else:
+                        local_count += 1
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    expired_ips.append(key)
+            if expired_ips:
+                await r_client.hdel("crowdsec:bans", *expired_ips)
+
+            for key, raw in all_ranges.items():
+                try:
+                    entry = json.loads(raw)
+                    if float(entry.get("expires_at", 0)) > now:
+                        if str(entry.get("origin", "")).upper() in {"CAPI", "LISTS"}:
+                            capi_count += 1
+                        else:
+                            local_count += 1
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+
+            if not SHADOW_MODE and local_bans_to_push:
+                for ip_key, cs_reason in local_bans_to_push[:20]:
+                    if not await r_client.get(f"crowdsec:suppressed:{ip_key}"):
+                        asyncio.create_task(ban_ip_pfsense(ip_key, cs_reason, "crowdsec", 1.0))
+
+            crowdsec_decisions_cache = {
+                "total": local_count + capi_count,
+                "local": local_count,
+                "capi": capi_count,
+            }
+            crowdsec_last_sync = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            crowdsec_sync_error = None
+            startup = False
+        except Exception as exc:
+            crowdsec_sync_error = type(exc).__name__
+            logger.warning("[CrowdSec LAPI] Erro na sincronização: %s", exc)
+            startup = True
+
+        await asyncio.sleep(CROWDSEC_SYNC_SECONDS)
 
 
 DYNAMIC_VIRTUAL_PATCHES = []
@@ -222,9 +458,11 @@ async def lifespan(_app: FastAPI):
         DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules([rule for rule in raw_rules if rule.get("enabled")])
     unban_task = asyncio.create_task(unban_scheduler())
     sync_task = asyncio.create_task(dynamic_rules_sync_loop())
+    crowdsec_task = asyncio.create_task(crowdsec_lapi_sync_loop())
     yield
     unban_task.cancel()
     sync_task.cancel()
+    crowdsec_task.cancel()
     save_model(model)
     snmp_engine.close_dispatcher()
 
@@ -376,7 +614,7 @@ def pfsense_headers() -> dict:
     return {"Authorization": f"{PFSENSE_CLIENT_ID} {PFSENSE_TOKEN}", "Content-Type": "application/json"}
 
 
-async def ban_ip_pfsense(attacker_ip: str):
+async def ban_ip_pfsense(attacker_ip: str, reason: str = "Bloqueio confirmado no motor Python/Redis", source: str = "wafbot", score: float = 0.0):
     if not PFSENSE_ENABLED or not PFSENSE_TOKEN or is_protected_ip(attacker_ip):
         return False
     if await r_client.get(f"banned:{attacker_ip}"):
@@ -426,7 +664,13 @@ async def ban_ip_pfsense(attacker_ip: str):
                     applied.raise_for_status()
                 await r_client.setex(f"banned:{attacker_ip}", BAN_TTL_SECONDS, "1")
                 await r_client.zadd("pfsense:ban_expiries", {attacker_ip: time.time() + BAN_TTL_SECONDS})
-                logger.info("[pfSense %s] IP %s banido por %ss.", PFSENSE_API_VERSION, attacker_ip, BAN_TTL_SECONDS)
+                await r_client.hset("waf:ban_meta", attacker_ip, json.dumps({
+                    "reason": reason[:160],
+                    "source": source,
+                    "score": round(float(score), 4),
+                    "bannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }, separators=(",", ":")))
+                logger.info("[pfSense %s] IP %s banido (%s) por %ss.", PFSENSE_API_VERSION, attacker_ip, source, BAN_TTL_SECONDS)
         except Exception as exc:
             logger.error("[pfSense API Erro] %s", exc)
 
@@ -493,6 +737,9 @@ class RuntimeConfig(BaseModel):
     snmpEnabled: bool | None = None
     snmpHost: str | None = None
     snmpPort: int | None = None
+    crowdsecEnabled: bool | None = None
+    crowdsecSyncSeconds: int | None = None
+    crowdsecBlockOnCapi: bool | None = None
 
 
 class DynamicRulesRequest(BaseModel):
@@ -502,6 +749,7 @@ class DynamicRulesRequest(BaseModel):
 def apply_runtime_config(values: dict) -> dict:
     global SHADOW_MODE, BLOCK_THRESHOLD, MIN_WARMUP_SAMPLES, BAN_TTL_SECONDS
     global PROTECT_PRIVATE_IPS, ALLOWLIST_CIDRS, SNMP_ENABLED, SNMP_HOST, SNMP_PORT
+    global CROWDSEC_ENABLED, CROWDSEC_SYNC_SECONDS, CROWDSEC_BLOCK_ON_CAPI
     if "shadowMode" in values:
         SHADOW_MODE = bool(values["shadowMode"])
     if "blockThreshold" in values:
@@ -520,6 +768,12 @@ def apply_runtime_config(values: dict) -> dict:
         SNMP_HOST = str(values["snmpHost"])
     if "snmpPort" in values:
         SNMP_PORT = int(values["snmpPort"])
+    if "crowdsecEnabled" in values:
+        CROWDSEC_ENABLED = bool(values["crowdsecEnabled"])
+    if "crowdsecSyncSeconds" in values:
+        CROWDSEC_SYNC_SECONDS = max(5, min(300, int(values["crowdsecSyncSeconds"])))
+    if "crowdsecBlockOnCapi" in values:
+        CROWDSEC_BLOCK_ON_CAPI = bool(values["crowdsecBlockOnCapi"])
     return {
         "shadowMode": SHADOW_MODE,
         "blockThreshold": BLOCK_THRESHOLD,
@@ -530,6 +784,10 @@ def apply_runtime_config(values: dict) -> dict:
         "snmpEnabled": SNMP_ENABLED,
         "snmpHost": SNMP_HOST,
         "snmpPort": SNMP_PORT,
+        "crowdsecEnabled": CROWDSEC_ENABLED,
+        "crowdsecLapiUrl": CROWDSEC_LAPI_URL,
+        "crowdsecSyncSeconds": CROWDSEC_SYNC_SECONDS,
+        "crowdsecBlockOnCapi": CROWDSEC_BLOCK_ON_CAPI,
     }
 
 
@@ -589,6 +847,7 @@ async def admin_state():
         "waf:stats:traps", "waf:stats:latency_sum"
     )
     bans = await r_client.zrange("pfsense:ban_expiries", 0, -1, withscores=True)
+    ban_meta_map = await r_client.hgetall("waf:ban_meta") if bans else {}
     config_raw = await r_client.get("waf:runtime_config")
     rules_raw = await r_client.get("waf:dynamic_rules")
     event_rows = await r_client.lrange("waf:events", 0, 99)
@@ -600,29 +859,43 @@ async def admin_state():
             continue
     rules = json.loads(rules_raw) if rules_raw else []
     now = time.time()
+    enriched_bans = []
+    for ip, expiry in bans:
+        meta = {}
+        raw_meta = ban_meta_map.get(ip)
+        if raw_meta:
+            try:
+                meta = json.loads(raw_meta)
+            except (TypeError, json.JSONDecodeError):
+                meta = {}
+        enriched_bans.append({
+            "ip": ip,
+            "remaining_seconds": max(0, int(expiry - now)),
+            "reason": meta.get("reason", "Bloqueio confirmado no motor Python/Redis"),
+            "source": meta.get("source", "wafbot"),
+            "score": meta.get("score", 0),
+        })
     return {
         "status": "ok",
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "shadow_mode": SHADOW_MODE,
         "samples_seen": samples_seen,
         "model_ready": samples_seen >= MIN_WARMUP_SAMPLES,
-        "config": json.loads(config_raw) if config_raw else apply_runtime_config({}),
+        "config": apply_runtime_config(json.loads(config_raw)) if config_raw else apply_runtime_config({}),
         "stats": {
             "totalRequests": int(counters[0] or 0),
             "allowedRequests": int(counters[1] or 0),
             "shadowAlerts": int(counters[2] or 0),
             "blockedRequests": int(counters[3] or 0),
             "samplesLearned": samples_seen,
-            "activeBans": len(bans),
+            "activeBans": len(enriched_bans),
             "snmpTrapsSent": int(counters[4] or 0),
             "avgLatencyMs": round(float(counters[5] or 0) / max(int(counters[0] or 0), 1), 2),
             "modelReady": samples_seen >= MIN_WARMUP_SAMPLES,
             "activeDynamicRules": sum(1 for rule in rules if rule.get("enabled")),
+            "crowdsecDecisions": crowdsec_decisions_cache["total"] if CROWDSEC_ENABLED else 0,
         },
-        "bans": [
-            {"ip": ip, "remaining_seconds": max(0, int(expiry - now))}
-            for ip, expiry in bans
-        ],
+        "bans": enriched_bans,
         "events": events,
         "system": system_resource_metrics(),
         "dynamic_rules": rules,
@@ -663,10 +936,30 @@ async def admin_integrations():
         except Exception as exc:
             pfsense_status = type(exc).__name__
 
+    if not CROWDSEC_ENABLED:
+        cs_status = "disabled"
+    elif not CROWDSEC_BOUNCER_KEY:
+        cs_status = "missing_credentials"
+    elif crowdsec_sync_error:
+        cs_status = crowdsec_sync_error
+    elif crowdsec_last_sync:
+        cs_status = "ok"
+    else:
+        cs_status = "initializing"
+
     return {
         "engine": "ok",
         "redis": redis_status,
         "pfsense": pfsense_status,
+        "crowdsec": {
+            "status": cs_status,
+            "lapiUrl": CROWDSEC_LAPI_URL,
+            "activeDecisions": crowdsec_decisions_cache["total"] if CROWDSEC_ENABLED else 0,
+            "localDecisions": crowdsec_decisions_cache["local"] if CROWDSEC_ENABLED else 0,
+            "capiDecisions": crowdsec_decisions_cache["capi"] if CROWDSEC_ENABLED else 0,
+            "lastSyncAt": crowdsec_last_sync,
+            "error": crowdsec_sync_error,
+        },
         "dynamicRules": {
             "configured": bool(DYNAMIC_RULES_URL),
             "lastSuccessAt": last_dynamic_rules_sync,
@@ -739,6 +1032,8 @@ async def update_runtime_config(req: RuntimeConfig):
         raise HTTPException(status_code=422, detail="banTtlSeconds fora do intervalo permitido")
     if "snmpPort" in values and not 1 <= values["snmpPort"] <= 65535:
         raise HTTPException(status_code=422, detail="snmpPort fora do intervalo permitido")
+    if "crowdsecSyncSeconds" in values and not 5 <= values["crowdsecSyncSeconds"] <= 300:
+        raise HTTPException(status_code=422, detail="crowdsecSyncSeconds fora do intervalo permitido")
     if "allowlistCidrs" in values:
         try:
             for cidr in values["allowlistCidrs"]:
@@ -843,6 +1138,38 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
         await record_request_result("ALLOW", started_at, req.host, req.backend, event)
         return {"action": "ALLOW", "score": 0.0, "reason": "allowlist"}
 
+    cs_decision = await crowdsec_lookup_decision(req.ip)
+    if cs_decision:
+        cs_origin = str(cs_decision.get("origin") or "crowdsec")
+        cs_scenario = str(cs_decision.get("scenario") or "threat-intel")
+        reason = f"CrowdSec:{cs_origin}:{cs_scenario}"
+        action = "SHADOW_ALERT" if SHADOW_MODE else "BLOCK"
+        bg.add_task(trigger_snmp, req.ip, 1.0, reason, req.url)
+        if action == "BLOCK":
+            bg.add_task(ban_ip_pfsense, req.ip, reason, "crowdsec", 1.0)
+        event = {
+            "id": event_id,
+            "timestamp": timestamp,
+            "ip": req.ip,
+            "method": req.method[:16],
+            "url": event_url,
+            "bodySize": max(req.content_length, 0),
+            "statusCode": 403 if action == "BLOCK" else None,
+            "features": empty_features,
+            "baseAnomalyScore": 0.0,
+            "evasionBoost": 1.0,
+            "finalScore": 1.0,
+            "decision": action,
+            "reason": reason,
+            "matches": [],
+            "learned": False,
+            "warmupBlocked": False,
+            "latencyMs": round((time.perf_counter() - started_at) * 1000, 2),
+            "backend": req.backend,
+        }
+        await record_request_result(action, started_at, req.host, req.backend, event)
+        return {"action": action, "score": 1.0, "reason": reason}
+
     features = await extract_features(req)
     await r_client.setex(f"feat:{req.request_id}", 30, json.dumps(features))
 
@@ -859,7 +1186,7 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
             action = "SHADOW_ALERT"
         else:
             action = "BLOCK"
-            bg.add_task(ban_ip_pfsense, req.ip)
+            bg.add_task(ban_ip_pfsense, req.ip, reason, "wafbot", score)
 
     event = {
         "id": event_id,
@@ -919,12 +1246,24 @@ async def learn(fb: FeedbackData):
 async def list_bans():
     now = time.time()
     entries = await r_client.zrange("pfsense:ban_expiries", 0, -1, withscores=True)
-    return {
-        "bans": [
-            {"ip": ip, "remaining_seconds": max(0, int(exp - now))}
-            for ip, exp in entries
-        ]
-    }
+    ban_meta_map = await r_client.hgetall("waf:ban_meta") if entries else {}
+    bans = []
+    for ip, exp in entries:
+        meta = {}
+        raw_meta = ban_meta_map.get(ip)
+        if raw_meta:
+            try:
+                meta = json.loads(raw_meta)
+            except (TypeError, json.JSONDecodeError):
+                meta = {}
+        bans.append({
+            "ip": ip,
+            "remaining_seconds": max(0, int(exp - now)),
+            "reason": meta.get("reason", "Bloqueio confirmado no motor Python/Redis"),
+            "source": meta.get("source", "wafbot"),
+            "score": meta.get("score", 0),
+        })
+    return {"bans": bans}
 
 
 @app.post("/unban", dependencies=[Depends(verify_internal_secret)])
@@ -935,7 +1274,11 @@ async def unban_ip(req: UnbanRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="IP inválido")
 
-    exists = bool(await r_client.get(f"banned:{raw_ip}")) or await r_client.zscore("pfsense:ban_expiries", raw_ip) is not None
+    exists = (
+        bool(await r_client.get(f"banned:{raw_ip}"))
+        or await r_client.zscore("pfsense:ban_expiries", raw_ip) is not None
+        or await r_client.hexists("crowdsec:bans", raw_ip)
+    )
     firewall_synced = await sync_pfsense_alias_remove([raw_ip])
     if not firewall_synced:
         raise HTTPException(status_code=502, detail="pfSense não confirmou a remoção do IP; Redis não foi alterado")
@@ -943,7 +1286,12 @@ async def unban_ip(req: UnbanRequest):
     pipe = r_client.pipeline()
     pipe.delete(f"banned:{raw_ip}", f"err:{raw_ip}", f"rate:{raw_ip}")
     pipe.zrem("pfsense:ban_expiries", raw_ip)
+    pipe.hdel("crowdsec:bans", raw_ip)
+    pipe.hdel("waf:ban_meta", raw_ip)
+    pipe.setex(f"crowdsec:suppressed:{raw_ip}", max(BAN_TTL_SECONDS, 3600), "1")
     await pipe.execute()
+
+    crowdsec_synced = await crowdsec_delete_decision(raw_ip)
 
     if req.allowlist:
         net = ipaddress.ip_network(f"{addr}/{addr.max_prefixlen}", strict=False)
@@ -959,6 +1307,7 @@ async def unban_ip(req: UnbanRequest):
         "removed": exists,
         "allowlisted": req.allowlist,
         "firewall_synced": firewall_synced,
+        "crowdsec_synced": crowdsec_synced,
     }
 `;
 
@@ -1220,6 +1569,8 @@ events { worker_connections 4096; }
 
 http {
     lua_package_path '/opt/wafbot/nginx/?.lua;;';
+    access_log /usr/local/openresty/nginx/logs/access.log combined;
+    error_log /usr/local/openresty/nginx/logs/error.log warn;
     client_max_body_size ${config.nginxMaxBodyMb}m;
     client_body_buffer_size 64k;
     server_tokens off;
@@ -1378,6 +1729,15 @@ PFSENSE_CLIENT_ID=cole_aqui_o_client_id_se_v1
 PFSENSE_TOKEN=cole_aqui_a_api_key_ou_token
 PFSENSE_ALIAS=${config.pfsenseAlias}
 PFSENSE_VERIFY_TLS=${config.pfsenseVerifyTls ? 'true' : 'false'}
+
+# CrowdSec Unificado (LAPI + Community Blocklist + WafBot Bouncer)
+CROWDSEC_ENABLED=${config.crowdsecEnabled ? 'true' : 'false'}
+CROWDSEC_LAPI_URL=${config.crowdsecLapiUrl}
+CROWDSEC_SYNC_SECONDS=${config.crowdsecSyncSeconds}
+CROWDSEC_BLOCK_ON_CAPI=${config.crowdsecBlockOnCapi ? 'true' : 'false'}
+CROWDSEC_BOUNCER_KEY=
+CROWDSEC_LAPI_USER=wafbot-unban
+CROWDSEC_LAPI_PASSWORD=
 `;
 
   const setupSh = `#!/bin/bash
@@ -1421,11 +1781,68 @@ set -a
 source "$DIR/.env"
 set +a
 
+ensure_env_key() {
+    local key="$1"
+    local val="$2"
+    if grep -q "^$key=" "$DIR/.env"; then
+        sed -i "s|^$key=.*|$key=$val|" "$DIR/.env"
+    else
+        printf '%s=%s\n' "$key" "$val" >> "$DIR/.env"
+    fi
+}
+
+if [ "\${1:-}" = "--with-crowdsec" ]; then
+    ensure_env_key "CROWDSEC_ENABLED" "true"
+    ensure_env_key "CROWDSEC_LAPI_URL" "\${CROWDSEC_LAPI_URL:-http://127.0.0.1:8080}"
+    ensure_env_key "CROWDSEC_SYNC_SECONDS" "\${CROWDSEC_SYNC_SECONDS:-15}"
+    ensure_env_key "CROWDSEC_BLOCK_ON_CAPI" "\${CROWDSEC_BLOCK_ON_CAPI:-true}"
+    ensure_env_key "CROWDSEC_LAPI_USER" "\${CROWDSEC_LAPI_USER:-wafbot-unban}"
+    CROWDSEC_ENABLED="true"
+fi
+
 # Permite bind de VIPs mesmo antes de configurar IPs secundários ou verifica VIPs locais
 sysctl -w net.ipv4.ip_nonlocal_bind=1 >/dev/null 2>&1 || true
 
 echo "==> A atualizar dependências Python..."
 ./venv/bin/pip install -q -r app/requirements.txt
+
+if [ "\${CROWDSEC_ENABLED:-false}" = "true" ]; then
+    echo "==> A configurar CrowdSec unificado (LAPI + Community Blocklist + logs OpenResty)..."
+    if ! command -v cscli &> /dev/null; then
+        curl -fsSL https://packagecloud.io/install/repositories/crowdsec/crowdsec/script.deb.sh | bash
+        apt-get install -y crowdsec
+    fi
+    mkdir -p /etc/crowdsec/acquis.d
+    cat << 'ACQUIS_EOF' > /etc/crowdsec/acquis.d/wafbot-openresty.yaml
+filenames:
+  - /usr/local/openresty/nginx/logs/access.log
+  - /usr/local/openresty/nginx/logs/error.log
+labels:
+  type: nginx
+ACQUIS_EOF
+    cscli hub update >/dev/null 2>&1 || true
+    cscli collections install crowdsecurity/nginx crowdsecurity/http-cve crowdsecurity/base-http-scenarios >/dev/null 2>&1 || true
+    systemctl enable --now crowdsec
+
+    if [ -z "\${CROWDSEC_BOUNCER_KEY:-}" ] || [[ "\${CROWDSEC_BOUNCER_KEY:-}" == cole_aqui_* ]]; then
+        cscli bouncers delete wafbot-bouncer >/dev/null 2>&1 || true
+        NEW_CS_KEY="$(cscli bouncers add wafbot-bouncer -o raw)"
+        ensure_env_key "CROWDSEC_BOUNCER_KEY" "$NEW_CS_KEY"
+        CROWDSEC_BOUNCER_KEY="$NEW_CS_KEY"
+        echo "    + Bouncer 'wafbot-bouncer' registado em .env"
+    fi
+
+    CS_USER="\${CROWDSEC_LAPI_USER:-wafbot-unban}"
+    if [ -z "\${CROWDSEC_LAPI_PASSWORD:-}" ] || [[ "\${CROWDSEC_LAPI_PASSWORD:-}" == cole_aqui_* ]]; then
+        NEW_CS_PASS="$(openssl rand -hex 24)"
+        cscli machines delete "$CS_USER" >/dev/null 2>&1 || true
+        cscli machines add "$CS_USER" -p "$NEW_CS_PASS" -f - >/dev/null
+        ensure_env_key "CROWDSEC_LAPI_USER" "$CS_USER"
+        ensure_env_key "CROWDSEC_LAPI_PASSWORD" "$NEW_CS_PASS"
+        echo "    + Watcher '$CS_USER' registado para unban unificado na LAPI"
+    fi
+    systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec
+fi
 
 cat <<EOF > /etc/systemd/system/ai-waf.service
 [Unit]
@@ -1469,7 +1886,7 @@ systemctl enable --now ai-waf openresty
 systemctl restart ai-waf
 systemctl reload openresty
 
-echo "==> WafBot by vminova pronto para Drop-in NAT Cutover (Shadow Mode: $SHADOW_MODE)"
+echo "==> WafBot by vminova pronto para Drop-in NAT Cutover (Shadow Mode: $SHADOW_MODE | CrowdSec: \${CROWDSEC_ENABLED:-false})"
 echo "    NAT 1 ($WAN_IP_1:$NAT_PORT_1) -> $WAF_VIP_1:$NAT_PORT_1 -> $IIS_1_PROTOCOL://$IIS_IP:$IIS_1_PORT"
 echo "    NAT 2 ($WAN_IP_2:$NAT_PORT_2) -> $WAF_VIP_2:$NAT_PORT_2 -> $IIS_2_PROTOCOL://$IIS_2_IP:$IIS_2_PORT"
 echo "    UI Interna (apenas $ADMIN_LAN_CIDR): https://$WAF_LXC_IP:3443"

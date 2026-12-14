@@ -161,6 +161,13 @@ for service in redis-server ai-waf openresty wafbot-ui; do
         exit 1
     fi
 done
+if grep -q '^CROWDSEC_ENABLED=true' "$WAF_DIR/.env" 2>/dev/null; then
+    if ! systemctl is-active --quiet crowdsec; then
+        echo "ERRO: serviço crowdsec não está ativo com CROWDSEC_ENABLED=true." >&2
+        systemctl status crowdsec --no-pager || true
+        exit 1
+    fi
+fi
 
 curl --fail --silent --show-error http://127.0.0.1:3000/api/health >/dev/null
 ENGINE_HEALTH="$(curl --fail --silent --show-error http://127.0.0.1:8000/health)"

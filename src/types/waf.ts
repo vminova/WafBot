@@ -50,6 +50,7 @@ export interface BannedIpEntry {
   remainingSeconds: number;
   pfsenseAlias: string;
   apiVersion: 'v1' | 'v2';
+  source?: 'wafbot' | 'crowdsec';
 }
 
 export interface SnmpTrapEntry {
@@ -99,6 +100,10 @@ export interface WafConfig {
   nginxRateLimitRps: number;
   nginxMaxBodyMb: number;
   internalSecretToken: string;
+  crowdsecEnabled: boolean;
+  crowdsecLapiUrl: string;
+  crowdsecSyncSeconds: number;
+  crowdsecBlockOnCapi: boolean;
 }
 
 export type RuleTargetField = 'url' | 'body' | 'headers' | 'all';
@@ -157,6 +162,7 @@ export interface WafTelemetryState {
     avgLatencyMs: number;
     modelReady: boolean;
     activeDynamicRules: number;
+    crowdsecDecisions?: number;
   };
   events: WafInspectionEvent[];
   bans: BannedIpEntry[];

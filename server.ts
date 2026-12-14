@@ -234,18 +234,20 @@ async function getWafTelemetryState(): Promise<WafTelemetryState> {
     productionStateInitialized = true;
   }
   const production = await fetchProductionState();
+  engine.updateConfig(production.config);
   const config = { ...state.config, ...production.config } as WafConfig;
   config.shadowMode = production.shadow_mode;
   const observedAt = production.observed_at || new Date().toISOString();
   const bans = production.bans.map((ban) => ({
     ip: ban.ip,
-    reason: 'Bloqueio confirmado no motor Python/Redis',
-    score: 0,
+    reason: ban.reason || 'Bloqueio confirmado no motor Python/Redis',
+    score: ban.score ?? 0,
     bannedAt: observedAt,
     expiresAt: new Date(Date.parse(observedAt) + ban.remaining_seconds * 1000).toISOString(),
     remainingSeconds: ban.remaining_seconds,
     pfsenseAlias: config.pfsenseAlias,
     apiVersion: config.pfsenseApiVersion,
+    source: ban.source ?? 'wafbot',
   }));
   return {
     ...state,
@@ -311,6 +313,9 @@ const PRODUCTION_LIVE_CONFIG_FIELDS = new Set<keyof WafConfig>([
   'snmpEnabled',
   'snmpHost',
   'snmpPort',
+  'crowdsecEnabled',
+  'crowdsecSyncSeconds',
+  'crowdsecBlockOnCapi',
 ]);
 
 function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
@@ -330,6 +335,15 @@ function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
   if (safe.minWarmupSamples !== undefined && (safe.minWarmupSamples < 0 || safe.minWarmupSamples > 5000)) return null;
   if (safe.banTtlSeconds !== undefined && (safe.banTtlSeconds < 60 || safe.banTtlSeconds > 604800)) return null;
   if (safe.snmpPort !== undefined && (safe.snmpPort < 1 || safe.snmpPort > 65535)) return null;
+  if (safe.crowdsecSyncSeconds !== undefined && (!Number.isInteger(safe.crowdsecSyncSeconds) || safe.crowdsecSyncSeconds < 5 || safe.crowdsecSyncSeconds > 300)) return null;
+  if (safe.crowdsecLapiUrl !== undefined) {
+    try {
+      const parsed = new URL(safe.crowdsecLapiUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    } catch {
+      return null;
+    }
+  }
   for (const key of ['natPort1', 'natPort2', 'iis1Port', 'iis2Port'] as const) {
     const value = safe[key];
     if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 65535)) return null;
@@ -813,10 +827,30 @@ async function startServer() {
       }
     };
 
+    const currentConfig = engine.getState().config;
     let engineIntegrations = {
       engine: isProductionEngineRequired() ? 'unavailable' : 'simulation',
       redis: isProductionEngineRequired() ? 'unknown' : 'not_applicable',
       pfsense: isProductionEngineRequired() ? 'unknown' : 'not_applicable',
+      crowdsec: isProductionEngineRequired()
+        ? {
+            status: 'unknown',
+            lapiUrl: currentConfig.crowdsecLapiUrl,
+            activeDecisions: 0,
+            localDecisions: 0,
+            capiDecisions: 0,
+            lastSyncAt: null as string | null,
+            error: null as string | null,
+          }
+        : {
+            status: currentConfig.crowdsecEnabled ? 'simulation' : 'disabled',
+            lapiUrl: currentConfig.crowdsecLapiUrl,
+            activeDecisions: currentConfig.crowdsecEnabled ? 2 : 0,
+            localDecisions: currentConfig.crowdsecEnabled ? 1 : 0,
+            capiDecisions: currentConfig.crowdsecEnabled ? 1 : 0,
+            lastSyncAt: null as string | null,
+            error: null as string | null,
+          },
       dynamicRules: { configured: false, lastSuccessAt: null as string | null, error: null as string | null },
     };
     if (isProductionEngineRequired()) {
@@ -834,6 +868,7 @@ async function startServer() {
         redis: engineIntegrations.redis,
         openresty: isProductionEngineRequired() ? unitStatus('openresty') : 'not_applicable',
         pfsense: engineIntegrations.pfsense,
+        crowdsec: engineIntegrations.crowdsec,
         dynamicRules: engineIntegrations.dynamicRules,
         cveFeeds: {
           cisa: cveMonitorState.sourcesOk.cisa,
