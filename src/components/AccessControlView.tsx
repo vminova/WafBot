@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { GlobeLock, Plus, ShieldCheck, Trash2, Unlock } from 'lucide-react';
+import { GlobeLock, Plus, ShieldCheck, SlidersHorizontal, Trash2, Unlock } from 'lucide-react';
 import { apiFetch } from '../lib/apiClient.ts';
-import type { WafConfig, WafTelemetryState } from '../types/waf.ts';
+import type { DomainPolicyOverride, WafConfig, WafTelemetryState } from '../types/waf.ts';
 
 interface AccessControlViewProps {
   state: WafTelemetryState;
@@ -44,6 +44,15 @@ export function AccessControlView({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [newCidr, setNewCidr] = useState('');
   const [crowdsecStatus, setCrowdsecStatus] = useState<CrowdsecIntegrationStatus | null>(null);
+  const [maxAliasInput, setMaxAliasInput] = useState<string>(String(config.maxPfsenseAliasIps ?? 1500));
+  const [policyDomain, setPolicyDomain] = useState('');
+  const [policyPath, setPolicyPath] = useState('/');
+  const [policyMode, setPolicyMode] = useState<DomainPolicyOverride['mode']>('shadow');
+  const [policyThreshold, setPolicyThreshold] = useState('');
+
+  useEffect(() => {
+    setMaxAliasInput(String(config.maxPfsenseAliasIps ?? 1500));
+  }, [config.maxPfsenseAliasIps]);
 
   useEffect(() => {
     let active = true;
@@ -94,6 +103,58 @@ export function AccessControlView({
   const handleRemoveCidr = async (cidr: string) => {
     await onUpdateConfig({
       allowlistCidrs: config.allowlistCidrs.filter((c) => c !== cidr),
+    });
+  };
+
+  const handleSaveMaxAlias = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Math.round(Number(maxAliasInput));
+    if (!Number.isFinite(parsed) || parsed < 100 || parsed > 20000) return;
+    await onUpdateConfig({ maxPfsenseAliasIps: parsed });
+  };
+
+  const handleAddDomainPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const domainPattern = policyDomain.trim().toLowerCase();
+    const pathPrefix = policyPath.trim() || '/';
+    if (!domainPattern || !pathPrefix.startsWith('/')) return;
+    const thresholdRaw = policyThreshold.trim();
+    const parsedThreshold = thresholdRaw ? Number(thresholdRaw) : undefined;
+    if (
+      parsedThreshold !== undefined &&
+      (!Number.isFinite(parsedThreshold) || parsedThreshold < 0.4 || parsedThreshold > 0.98)
+    ) {
+      return;
+    }
+
+    const nextPolicy: DomainPolicyOverride = {
+      id: `pol_${Date.now().toString(36)}`,
+      domainPattern,
+      pathPrefix,
+      mode: policyMode,
+      ...(parsedThreshold !== undefined ? { blockThreshold: parsedThreshold } : {}),
+      enabled: true,
+    };
+
+    await onUpdateConfig({
+      domainPolicies: [...(config.domainPolicies ?? []), nextPolicy],
+    });
+    setPolicyDomain('');
+    setPolicyPath('/');
+    setPolicyThreshold('');
+  };
+
+  const handleToggleDomainPolicy = async (id: string) => {
+    await onUpdateConfig({
+      domainPolicies: (config.domainPolicies ?? []).map((pol) =>
+        pol.id === id ? { ...pol, enabled: !pol.enabled } : pol
+      ),
+    });
+  };
+
+  const handleDeleteDomainPolicy = async (id: string) => {
+    await onUpdateConfig({
+      domainPolicies: (config.domainPolicies ?? []).filter((pol) => pol.id !== id),
     });
   };
 
@@ -351,6 +412,173 @@ export function AccessControlView({
               </div>
             ))}
           </div>
+        </div>
+      </div>
+
+      {/* Resiliência & Políticas por Domínio / Rota */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="h-4 w-4 text-slate-700 dark:text-slate-300" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Resiliência do Proxy & Capacidade pfSense
+            </h2>
+          </div>
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+            Define o comportamento do OpenResty caso o motor Python exceda o timeout e o teto máximo de IPs sincronizados para o alias da firewall pfSense.
+          </p>
+
+          <div className="mt-4 space-y-4 border-t border-slate-100 pt-4 text-xs dark:border-slate-800">
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                checked={config.failOpenOnTimeout ?? false}
+                disabled={busy}
+                onChange={(e) => void onUpdateConfig({ failOpenOnTimeout: e.target.checked })}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300"
+              />
+              <span>
+                <strong className="block text-slate-900 dark:text-slate-100">
+                  Fail-Open se o motor Python/IA exceder timeout
+                </strong>
+                <span className="text-slate-500 dark:text-slate-400">
+                  Por omissão (desativado), o OpenResty aplica <strong>Fail-Closed (HTTP 503)</strong> para segurança máxima. Ative se priorizar disponibilidade contínua caso o motor esteja em reinício ou sobrecarga.
+                </span>
+              </span>
+            </label>
+
+            <form onSubmit={handleSaveMaxAlias} className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <div className="flex-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Limite Máximo de IPs no Alias pfSense (LRU, 100–20000)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={20000}
+                  value={maxAliasInput}
+                  onChange={(e) => setMaxAliasInput(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Guardar Limite
+              </button>
+            </form>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Se o alias <span className="font-mono">{config.pfsenseAlias}</span> atingir este teto, os IPs mais antigos são removidos da pfSense, mantendo o bloqueio imediato L7 via Redis no OpenResty.
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Políticas por Domínio & Rota
+            </h2>
+            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+              {(config.domainPolicies ?? []).filter((p) => p.enabled).length} ativas
+            </span>
+          </div>
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+            Sobreponha o modo global (<span className="font-mono">Shadow</span>, <span className="font-mono">Block</span> ou <span className="font-mono">Bypass ML</span>) e o threshold por domínio (<span className="font-mono">*.empresa.pt</span>) ou prefixo de URL (<span className="font-mono">/api/</span>).
+          </p>
+
+          <form onSubmit={handleAddDomainPolicy} className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <input
+              type="text"
+              value={policyDomain}
+              onChange={(e) => setPolicyDomain(e.target.value)}
+              placeholder="portal.empresa.pt ou *.empresa.pt"
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 sm:col-span-4"
+            />
+            <input
+              type="text"
+              value={policyPath}
+              onChange={(e) => setPolicyPath(e.target.value)}
+              placeholder="/api/"
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 sm:col-span-3"
+            />
+            <select
+              aria-label="Modo da política por domínio"
+              value={policyMode}
+              onChange={(e) => setPolicyMode(e.target.value as DomainPolicyOverride['mode'])}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 sm:col-span-3"
+            >
+              <option value="shadow">Shadow Mode</option>
+              <option value="block">Bloqueio Ativo</option>
+              <option value="bypass_ml">Bypass ML (Só Assinaturas)</option>
+              <option value="inherit">Herdar Global</option>
+            </select>
+            <input
+              type="number"
+              step="0.01"
+              min="0.4"
+              max="0.98"
+              value={policyThreshold}
+              onChange={(e) => setPolicyThreshold(e.target.value)}
+              placeholder="Thr"
+              title="Threshold opcional (0.40 - 0.98)"
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 sm:col-span-2"
+            />
+            <button
+              type="submit"
+              disabled={busy || !policyDomain.trim()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500 sm:col-span-12"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Adicionar Exceção / Política
+            </button>
+          </form>
+
+          {(config.domainPolicies ?? []).length === 0 ? (
+            <div className="mt-4 rounded-lg border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              Nenhuma política por domínio configurada (todos os domínios seguem o modo global).
+            </div>
+          ) : (
+            <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+              {(config.domainPolicies ?? []).map((pol) => (
+                <div key={pol.id} className="flex items-center justify-between gap-2 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {pol.domainPattern} <span className="text-slate-500">{pol.pathPrefix}</span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Modo: <span className="font-mono">{pol.mode}</span>
+                      {pol.blockThreshold !== undefined ? ` · Threshold ${pol.blockThreshold.toFixed(2)}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleDomainPolicy(pol.id)}
+                      disabled={busy}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                        pol.enabled
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                          : 'border-slate-200 text-slate-500 dark:border-slate-700 dark:text-slate-400'
+                      }`}
+                    >
+                      {pol.enabled ? 'Ativa' : 'Inativa'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteDomainPolicy(pol.id)}
+                      disabled={busy}
+                      aria-label={`Remover política ${pol.domainPattern}`}
+                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

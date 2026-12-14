@@ -24,9 +24,16 @@ export function generateWafbotBundle(
     null,
     4
   );
+  const domainPoliciesJsonLiteral = JSON.stringify(JSON.stringify(config.domainPolicies ?? []));
+  const safeInternalCaPath = /^\/[a-zA-Z0-9._/-]+$/.test(config.internalCaPath || '')
+    ? config.internalCaPath
+    : '/etc/ai-waf/certs/internal-ca.pem';
+  const engineTimeoutMs = Math.max(100, Math.min(2000, Math.round(config.engineTimeoutMs || 350)));
 
   const mainPy = `import asyncio
+import fcntl
 import hmac
+import html
 import ipaddress
 import json
 import logging
@@ -90,6 +97,9 @@ PFSENSE_CLIENT_ID = os.getenv("PFSENSE_CLIENT_ID", "")
 PFSENSE_TOKEN = os.getenv("PFSENSE_TOKEN", "")
 PFSENSE_ALIAS = os.getenv("PFSENSE_ALIAS", "${config.pfsenseAlias}")
 PFSENSE_VERIFY_TLS = os.getenv("PFSENSE_VERIFY_TLS", "${config.pfsenseVerifyTls ? 'true' : 'false'}").lower() == "true"
+MAX_PFSENSE_ALIAS_IPS = max(100, min(20000, int(os.getenv("MAX_PFSENSE_ALIAS_IPS", "${config.maxPfsenseAliasIps}"))))
+FAIL_OPEN_ON_TIMEOUT = os.getenv("WAF_FAIL_OPEN", "${config.failOpenOnTimeout ? 'true' : 'false'}").lower() == "true"
+DOMAIN_POLICIES: list[dict] = json.loads(${domainPoliciesJsonLiteral})
 
 # CrowdSec Unificado (LAPI + CAPI)
 CROWDSEC_ENABLED = os.getenv("CROWDSEC_ENABLED", "${config.crowdsecEnabled ? 'true' : 'false'}").lower() == "true"
@@ -102,12 +112,18 @@ CROWDSEC_BLOCK_ON_CAPI = os.getenv("CROWDSEC_BLOCK_ON_CAPI", "${config.crowdsecB
 
 r_client = redis.from_url(REDIS_URL, decode_responses=True)
 snmp_engine = SnmpEngine()
+WORKER_ID = uuid.uuid4().hex[:8]
+MODEL_LOCK_PATH = MODEL_PATH.with_suffix(".lock")
 samples_seen = 0
 last_dynamic_rules_sync = None
 dynamic_rules_sync_error = None
 crowdsec_last_sync = None
 crowdsec_sync_error = None
 crowdsec_decisions_cache = {"total": 0, "local": 0, "capi": 0}
+_local_config_ver = ""
+_local_rules_ver = ""
+_last_sync_check_at = 0.0
+_state_sync_lock = asyncio.Lock()
 
 
 def load_or_init_model():
@@ -127,18 +143,73 @@ def load_or_init_model():
     )
 
 
-def save_model(current_model) -> None:
+def save_model(current_model, persisted_samples: int | None = None) -> None:
     try:
         MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = MODEL_PATH.with_suffix(".tmp")
-        with tmp.open("wb") as f:
-            pickle.dump({"model": current_model, "samples_seen": samples_seen}, f)
-        tmp.replace(MODEL_PATH)
+        with MODEL_LOCK_PATH.open("w") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            try:
+                tmp = MODEL_PATH.with_suffix(f".{WORKER_ID}.tmp")
+                count_to_save = samples_seen if persisted_samples is None else persisted_samples
+                with tmp.open("wb") as f:
+                    pickle.dump({"model": current_model, "samples_seen": count_to_save}, f)
+                tmp.replace(MODEL_PATH)
+            finally:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
     except Exception as exc:
         logger.error("Erro ao guardar snapshot do modelo: %s", exc)
 
 
 model = load_or_init_model()
+
+
+async def acquire_leader_lease(task_name: str, ttl_seconds: int = 35) -> bool:
+    key = f"waf:leader:{task_name}"
+    if await r_client.set(key, WORKER_ID, ex=ttl_seconds, nx=True):
+        return True
+    owner = await r_client.get(key)
+    if owner == WORKER_ID:
+        await r_client.expire(key, ttl_seconds)
+        return True
+    return False
+
+
+async def sync_redis_lua_flags() -> None:
+    has_shadow_policy = any(
+        bool(p.get("enabled", True)) and str(p.get("mode", "inherit")) == "shadow"
+        for p in DOMAIN_POLICIES
+    )
+    pipe = r_client.pipeline()
+    pipe.set("waf:shadow_mode", "1" if SHADOW_MODE else "0")
+    pipe.set("waf:fail_open", "1" if FAIL_OPEN_ON_TIMEOUT else "0")
+    pipe.set("waf:has_shadow_policy", "1" if has_shadow_policy else "0")
+    await pipe.execute()
+
+
+async def ensure_worker_synced(force: bool = False):
+    global DYNAMIC_VIRTUAL_PATCHES, _local_config_ver, _local_rules_ver, _last_sync_check_at
+    now = time.monotonic()
+    if not force and now - _last_sync_check_at < 2.0:
+        return
+    async with _state_sync_lock:
+        now = time.monotonic()
+        if not force and now - _last_sync_check_at < 2.0:
+            return
+        _last_sync_check_at = now
+        cfg_ver, rules_ver = await r_client.mget("waf:config_version", "waf:rules_version")
+        cfg_ver = cfg_ver or "0"
+        rules_ver = rules_ver or "0"
+        if cfg_ver != _local_config_ver:
+            saved_config = await r_client.get("waf:runtime_config")
+            if saved_config:
+                apply_runtime_config(json.loads(saved_config))
+            _local_config_ver = cfg_ver
+        if rules_ver != _local_rules_ver:
+            saved_rules = await r_client.get("waf:dynamic_rules")
+            if saved_rules:
+                raw_rules = json.loads(saved_rules)
+                DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules([rule for rule in raw_rules if rule.get("enabled")])
+            _local_rules_ver = rules_ver
 
 
 async def verify_internal_secret(x_waf_secret: str = Header(default="")):
@@ -150,17 +221,18 @@ async def unban_scheduler():
     """Remove automaticamente IPs cujo BAN_TTL_SECONDS já expirou no pfSense."""
     while True:
         try:
-            now = time.time()
-            expired = await r_client.zrangebyscore("pfsense:ban_expiries", 0, now)
-            if expired:
-                removed = await sync_pfsense_alias_remove(expired)
-                if removed:
-                    pipe = r_client.pipeline()
-                    pipe.zrem("pfsense:ban_expiries", *expired)
-                    pipe.hdel("waf:ban_meta", *expired)
-                    for ip in expired:
-                        pipe.delete(f"banned:{ip}")
-                    await pipe.execute()
+            if await acquire_leader_lease("unban_scheduler", 45):
+                now = time.time()
+                expired = await r_client.zrangebyscore("pfsense:ban_expiries", 0, now)
+                if expired:
+                    removed = await sync_pfsense_alias_remove(expired)
+                    if removed:
+                        pipe = r_client.pipeline()
+                        pipe.zrem("pfsense:ban_expiries", *expired)
+                        pipe.hdel("waf:ban_meta", *expired)
+                        for ip in expired:
+                            pipe.delete(f"banned:{ip}")
+                        await pipe.execute()
         except Exception as exc:
             logger.error("Erro no scheduler de desbloqueio: %s", exc)
         await asyncio.sleep(30)
@@ -283,6 +355,19 @@ async def crowdsec_lapi_sync_loop():
             continue
 
         try:
+            if not await acquire_leader_lease("crowdsec_sync", max(20, CROWDSEC_SYNC_SECONDS + 15)):
+                raw_cs_stats = await r_client.get("waf:crowdsec:stats")
+                if raw_cs_stats:
+                    try:
+                        parsed_cs = json.loads(raw_cs_stats)
+                        crowdsec_decisions_cache = parsed_cs.get("counts", crowdsec_decisions_cache)
+                        crowdsec_last_sync = parsed_cs.get("lastSyncAt", crowdsec_last_sync)
+                        crowdsec_sync_error = parsed_cs.get("error")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        pass
+                await asyncio.sleep(CROWDSEC_SYNC_SECONDS)
+                continue
+
             async with httpx.AsyncClient(timeout=8.0) as client:
                 res = await client.get(
                     f"{CROWDSEC_LAPI_URL}/v1/decisions/stream",
@@ -291,6 +376,11 @@ async def crowdsec_lapi_sync_loop():
                 )
             if res.status_code != 200:
                 crowdsec_sync_error = f"http_{res.status_code}"
+                await r_client.set("waf:crowdsec:stats", json.dumps({
+                    "counts": crowdsec_decisions_cache,
+                    "lastSyncAt": crowdsec_last_sync,
+                    "error": crowdsec_sync_error,
+                }), ex=300)
                 await asyncio.sleep(CROWDSEC_SYNC_SECONDS)
                 continue
 
@@ -380,6 +470,11 @@ async def crowdsec_lapi_sync_loop():
             }
             crowdsec_last_sync = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             crowdsec_sync_error = None
+            await r_client.set("waf:crowdsec:stats", json.dumps({
+                "counts": crowdsec_decisions_cache,
+                "lastSyncAt": crowdsec_last_sync,
+                "error": None,
+            }), ex=300)
             startup = False
         except Exception as exc:
             crowdsec_sync_error = type(exc).__name__
@@ -425,7 +520,8 @@ DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules(${dynamicRulesPyLiteral})
 async def dynamic_rules_sync_loop():
     global DYNAMIC_VIRTUAL_PATCHES, last_dynamic_rules_sync, dynamic_rules_sync_error
     while True:
-        if DYNAMIC_RULES_URL:
+        await ensure_worker_synced(force=False)
+        if DYNAMIC_RULES_URL and await acquire_leader_lease("dynamic_rules_sync", 140):
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
                     res = await client.get(DYNAMIC_RULES_URL, headers={"X-WAF-Secret": INTERNAL_SECRET})
@@ -435,6 +531,8 @@ async def dynamic_rules_sync_loop():
                             raise ValueError("formato de regras inválido")
                         compiled_rules = compile_dynamic_rules(rules)
                         DYNAMIC_VIRTUAL_PATCHES = compiled_rules
+                        await r_client.set("waf:dynamic_rules", json.dumps(rules))
+                        await r_client.incr("waf:rules_version")
                         last_dynamic_rules_sync = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                         dynamic_rules_sync_error = None
                     else:
@@ -448,22 +546,20 @@ async def dynamic_rules_sync_loop():
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await r_client.ping()
-    saved_config = await r_client.get("waf:runtime_config")
-    if saved_config:
-        apply_runtime_config(json.loads(saved_config))
-    saved_rules = await r_client.get("waf:dynamic_rules")
-    if saved_rules:
-        raw_rules = json.loads(saved_rules)
-        global DYNAMIC_VIRTUAL_PATCHES
-        DYNAMIC_VIRTUAL_PATCHES = compile_dynamic_rules([rule for rule in raw_rules if rule.get("enabled")])
+    await r_client.set("waf:stats:samples_seen", samples_seen, nx=True)
+    await ensure_worker_synced(force=True)
+    await sync_redis_lua_flags()
     unban_task = asyncio.create_task(unban_scheduler())
+    batch_task = asyncio.create_task(pfsense_batch_flusher())
     sync_task = asyncio.create_task(dynamic_rules_sync_loop())
     crowdsec_task = asyncio.create_task(crowdsec_lapi_sync_loop())
     yield
     unban_task.cancel()
+    batch_task.cancel()
     sync_task.cancel()
     crowdsec_task.cancel()
-    save_model(model)
+    current_total_samples = int(await r_client.get("waf:stats:samples_seen") or samples_seen)
+    save_model(model, current_total_samples)
     snmp_engine.close_dispatcher()
 
 
@@ -514,34 +610,82 @@ def recursive_unquote(value: str, rounds: int = 3) -> str:
     return current
 
 
-EVASION_PATTERNS = [
+def normalize_for_inspection(value: str, rounds: int = 3) -> str:
+    if not value:
+        return ""
+    current = value[:70000]
+    for _ in range(rounds):
+        nxt = unquote(current)
+        if nxt == current:
+            break
+        current = nxt
+    current = html.unescape(current)
+    current = re.sub(
+        r"\\\\u00([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)),
+        current,
+    )
+    current = re.sub(
+        r"\\\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)),
+        current,
+    )
+    current = re.sub(r"/\\*!(?:\\d+)?(.*?)\\*/", r" \\1 ", current, flags=re.S)
+    current = re.sub(r"/\\*.*?\\*/", " ", current, flags=re.S)
+    return current
+
+
+AUTH_PATH_RE = re.compile(
+    r"/(?:login|signin|sign-in|logon|auth|account/login|token|oauth|admin)(?:\\.[a-z0-9]+)?(?:$|[/?])",
+    re.I,
+)
+
+URL_EVASION_PATTERNS = [
     (re.compile(r"%u00[0-9a-f]{2}", re.I), 0.45, "IIS_UNICODE_U00"),
     (re.compile(r"%25(?:2e|2f|5c|00|3b)", re.I), 0.42, "IIS_DOUBLE_ENCODE"),
     (re.compile(r";\\.(?:js|css|png|jpg|gif|ico|svg)/", re.I), 0.45, "IIS_SEMICOLON_BYPASS"),
     (re.compile(r"(?:%5c|\\\\|/\\.\\.?/|/[^/]+\\.\\s*/|;/)", re.I), 0.52, "IIS_PATH_EQUIV_BYPASS"),
-    (re.compile(r"(?:<%@?\\s*(?:page|assembly|import)|runat\\s*=\\s*[\\x22']?server|compileroptions\\s*=|system\\.diagnostics\\.process|assembly\\.load|objectdataprovider|typeconfusedelegate|binaryformatter|cmd\\.exe\\s*/c)", re.I), 0.65, "ASPNET_NEMESIIS_RCE"),
     (re.compile(r"::\\$data", re.I), 0.55, "IIS_NTFS_ADS"),
     (re.compile(r"~[1-4](?:\\*|\\.|/|$)", re.I), 0.35, "IIS_SHORTNAME_TILDE"),
+]
+
+PAYLOAD_INJECTION_PATTERNS = [
+    (re.compile(r"(?:x-original-url|x-rewrite-url)\\s*:\\s*\\S+", re.I), 0.52, "IIS_HEADER_OVERRIDE"),
+    (re.compile(r"(?:<%@?\\s*(?:page|assembly|import)|runat\\s*=\\s*[\\x22']?server|compileroptions\\s*=|system\\.diagnostics\\.process|assembly\\.load|objectdataprovider|typeconfusedelegate|binaryformatter|cmd\\.exe\\s*/c)", re.I), 0.65, "ASPNET_NEMESIIS_RCE"),
     (re.compile(r"(?:\\.\\.[/\\\\]|%2e%2e[%2f%5c])", re.I), 0.42, "PATH_TRAVERSAL"),
     (re.compile(r"(?:web\\.config|machine\\.config|global\\.asax|trace\\.axd|elmah\\.axd|aspnet_client/system_web)", re.I), 0.52, "IIS_SENSITIVE_FILE"),
-    (re.compile(r"(?:union\\s+select|or\\s+1\\s*=\\s*1|xp_cmdshell|<script[\\s>]|onerror\\s*=|\\$\\{jndi:|powershell\\s+-e)", re.I), 0.48, "WEB_INJECTION"),
+    (re.compile(r"(?:union\\s+(?:all\\s+)?select|waitfor\\s+delay|pg_sleep\\s*\\(|sleep\\s*\\(\\s*\\d+|benchmark\\s*\\(|xp_cmdshell|sp_executesql|;\\s*(?:exec|execute|drop\\s+table|alter\\s+table|shutdown)\\b|information_schema\\.(?:tables|columns)|convert\\s*\\(\\s*int\\s*,|(?:\\x27|\\b)or\\s+[\\x22']?\\d+[\\x22']?\\s*=\\s*[\\x22']?\\d+|\\bor\\s+1\\s*=\\s*1\\b)", re.I), 0.48, "SQL_INJECTION"),
+    (re.compile(r"(?:<(?:script|svg|iframe|object|embed)[\\s>/]|\\bon(?:error|load|mouseover|focus|click|pointerenter)\\s*=|(?:javascript|vbscript):|data:text/html)", re.I), 0.48, "XSS_INJECTION"),
+    (re.compile(r"(?:<!(?:doctype|entity)[^>]*(?:system|public)\\b|(?:file|php|gopher|dict)://|169\\.254\\.169\\.254|\\{\\{[^}]{1,120}(?:__class__|__mro__|cycler|joiner|lipsum|config\\.items)[^}]{0,120}\\}\\}|\\$\\{jndi:|powershell\\s+-e)", re.I), 0.55, "XXE_SSRF_SSTI_RCE"),
 ]
 
 
 def iis_evasion_boost(url: str, body_sample: str = "", headers_sample: str = "") -> tuple[float, list[str]]:
-    decoded = recursive_unquote(url, rounds=3)
-    target = f"{url} {decoded} {body_sample} {headers_sample}"
+    decoded_url = recursive_unquote(url, rounds=3)
+    norm_url = normalize_for_inspection(url, rounds=3)
+    norm_body = normalize_for_inspection(body_sample, rounds=2)
+    norm_headers = normalize_for_inspection(headers_sample, rounds=2)
+    override_lines = "\\n".join(
+        line for line in headers_sample.splitlines()
+        if line.lower().startswith(("x-original-url:", "x-rewrite-url:", "x-forwarded-host:"))
+    )
+    url_target = f"{url.split('?', 1)[0]} {decoded_url.split('?', 1)[0]} {norm_url.split('?', 1)[0]} {override_lines}"
+    target = f"{url} {decoded_url} {norm_url} {body_sample} {norm_body} {headers_sample} {norm_headers}"
     reasons = []
     score = 0.0
-    for pattern, weight, tag in EVASION_PATTERNS:
+    for pattern, weight, tag in URL_EVASION_PATTERNS:
+        if pattern.search(url_target):
+            score += weight
+            reasons.append(tag)
+    for pattern, weight, tag in PAYLOAD_INJECTION_PATTERNS:
         if pattern.search(target):
             score += weight
             reasons.append(tag)
     for rx, weight, tag, field in DYNAMIC_VIRTUAL_PATCHES:
         field_target = (
-            f"{url} {decoded}" if field == "url"
-            else body_sample if field == "body"
-            else headers_sample if field == "headers"
+            f"{url} {decoded_url} {norm_url}" if field == "url"
+            else f"{body_sample} {norm_body}" if field == "body"
+            else f"{headers_sample} {norm_headers}" if field == "headers"
             else target
         )
         try:
@@ -567,11 +711,18 @@ def calc_entropy(text: str) -> float:
 
 
 async def extract_features(req: RequestData) -> dict:
+    is_auth_post = req.method.upper() == "POST" and bool(AUTH_PATH_RE.search(req.url))
     pipe = r_client.pipeline()
     pipe.get(f"err:{req.ip}")
     pipe.incr(f"rate:{req.ip}")
     pipe.expire(f"rate:{req.ip}", 10, nx=True)
-    err_raw, rate_10s, _ = await pipe.execute()
+    if is_auth_post:
+        pipe.incr(f"auth_rate:{req.ip}")
+        pipe.expire(f"auth_rate:{req.ip}", 60, nx=True)
+        err_raw, rate_10s, _, auth_rate_60s, _ = await pipe.execute()
+    else:
+        err_raw, rate_10s, _ = await pipe.execute()
+        auth_rate_60s = 0
     return {
         "url_len": len(req.url),
         "params": req.url.count("&") + (1 if "?" in req.url else 0),
@@ -579,6 +730,7 @@ async def extract_features(req: RequestData) -> dict:
         "body_len": req.content_length,
         "err_5m": int(err_raw or 0),
         "rate_10s": int(rate_10s),
+        "auth_rate_60s": int(auth_rate_60s or 0),
     }
 
 
@@ -615,64 +767,98 @@ def pfsense_headers() -> dict:
 
 
 async def ban_ip_pfsense(attacker_ip: str, reason: str = "Bloqueio confirmado no motor Python/Redis", source: str = "wafbot", score: float = 0.0):
-    if not PFSENSE_ENABLED or not PFSENSE_TOKEN or is_protected_ip(attacker_ip):
+    if is_protected_ip(attacker_ip):
         return False
     if await r_client.get(f"banned:{attacker_ip}"):
-        return
+        return True
 
-    async with r_client.lock("lock:pfsense_alias", timeout=10):
+    pipe = r_client.pipeline()
+    pipe.setex(f"banned:{attacker_ip}", BAN_TTL_SECONDS, "1")
+    pipe.zadd("pfsense:ban_expiries", {attacker_ip: time.time() + BAN_TTL_SECONDS})
+    pipe.hset("waf:ban_meta", attacker_ip, json.dumps({
+        "reason": reason[:160],
+        "source": source,
+        "score": round(float(score), 4),
+        "bannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }, separators=(",", ":")))
+    if PFSENSE_ENABLED and PFSENSE_TOKEN:
+        pipe.sadd("pfsense:ban_pending", attacker_ip)
+    await pipe.execute()
+    logger.info("[Ban L7/pfSense] IP %s marcado (%s) por %ss.", attacker_ip, source, BAN_TTL_SECONDS)
+    return True
+
+
+async def pfsense_batch_flusher():
+    """Agrupa múltiplos IPs bloqueados num único GET -> PATCH -> APPLY na API da pfSense com limite LRU."""
+    while True:
         try:
-            async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=5.0) as client:
-                endpoint = (
-                    f"{PFSENSE_URL}/api/v2/firewall/aliases"
-                    if PFSENSE_API_VERSION == "v2"
-                    else f"{PFSENSE_URL}/api/v1/firewall/alias?name={PFSENSE_ALIAS}"
-                )
-                res = await client.get(endpoint, headers=pfsense_headers())
-                if res.status_code != 200:
-                    return
-                payload = res.json().get("data", {})
-                target = (
-                    next((a for a in payload if a.get("name") == PFSENSE_ALIAS), None)
-                    if isinstance(payload, list)
-                    else payload
-                )
-                if not target:
-                    return
-                raw_addr = target.get("address", [])
-                addresses = raw_addr.split() if isinstance(raw_addr, str) else list(raw_addr)
-                if attacker_ip not in addresses:
-                    addresses.append(attacker_ip)
-                    update_url = (
-                        f"{PFSENSE_URL}/api/v2/firewall/alias"
-                        if PFSENSE_API_VERSION == "v2"
-                        else f"{PFSENSE_URL}/api/v1/firewall/alias"
-                    )
-                    method = client.patch if PFSENSE_API_VERSION == "v2" else client.put
-                    update = await method(
-                        update_url,
-                        headers=pfsense_headers(),
-                        json={"id": target.get("id"), "name": PFSENSE_ALIAS, "type": "host", "address": addresses},
-                    )
-                    update.raise_for_status()
-                    apply_url = (
-                        f"{PFSENSE_URL}/api/v2/firewall/apply"
-                        if PFSENSE_API_VERSION == "v2"
-                        else f"{PFSENSE_URL}/api/v1/firewall/apply"
-                    )
-                    applied = await client.post(apply_url, headers=pfsense_headers())
-                    applied.raise_for_status()
-                await r_client.setex(f"banned:{attacker_ip}", BAN_TTL_SECONDS, "1")
-                await r_client.zadd("pfsense:ban_expiries", {attacker_ip: time.time() + BAN_TTL_SECONDS})
-                await r_client.hset("waf:ban_meta", attacker_ip, json.dumps({
-                    "reason": reason[:160],
-                    "source": source,
-                    "score": round(float(score), 4),
-                    "bannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }, separators=(",", ":")))
-                logger.info("[pfSense %s] IP %s banido (%s) por %ss.", PFSENSE_API_VERSION, attacker_ip, source, BAN_TTL_SECONDS)
+            if PFSENSE_ENABLED and PFSENSE_TOKEN and await acquire_leader_lease("pfsense_batch_flusher", 20):
+                pending = list(await r_client.smembers("pfsense:ban_pending"))[:50]
+                if pending:
+                    async with r_client.lock("lock:pfsense_alias", timeout=15):
+                        async with httpx.AsyncClient(verify=PFSENSE_VERIFY_TLS, timeout=8.0) as client:
+                            endpoint = (
+                                f"{PFSENSE_URL}/api/v2/firewall/aliases"
+                                if PFSENSE_API_VERSION == "v2"
+                                else f"{PFSENSE_URL}/api/v1/firewall/alias?name={PFSENSE_ALIAS}"
+                            )
+                            res = await client.get(endpoint, headers=pfsense_headers())
+                            if res.status_code == 200:
+                                payload = res.json().get("data", {})
+                                target = (
+                                    next((a for a in payload if a.get("name") == PFSENSE_ALIAS), None)
+                                    if isinstance(payload, list)
+                                    else payload
+                                )
+                                if target:
+                                    raw_addr = target.get("address", [])
+                                    addresses = raw_addr.split() if isinstance(raw_addr, str) else list(raw_addr)
+                                    changed = False
+                                    for ip in pending:
+                                        if ip not in addresses:
+                                            addresses.append(ip)
+                                            changed = True
+                                    if len(addresses) > MAX_PFSENSE_ALIAS_IPS:
+                                        top_active = await r_client.zrevrange("pfsense:ban_expiries", 0, MAX_PFSENSE_ALIAS_IPS - 1)
+                                        top_set = set(top_active)
+                                        retained = [ip for ip in addresses if ip in top_set]
+                                        if len(retained) > MAX_PFSENSE_ALIAS_IPS:
+                                            retained = retained[-MAX_PFSENSE_ALIAS_IPS:]
+                                        elif not retained:
+                                            retained = addresses[-MAX_PFSENSE_ALIAS_IPS:]
+                                        if len(retained) != len(addresses):
+                                            logger.info(
+                                                "[pfSense Alias Cap] Alias limitado a %s IPs (%s antigos removidos; bloqueio L7 mantido em Redis).",
+                                                MAX_PFSENSE_ALIAS_IPS,
+                                                len(addresses) - len(retained),
+                                            )
+                                            addresses = retained
+                                            changed = True
+                                    if changed:
+                                        update_url = (
+                                            f"{PFSENSE_URL}/api/v2/firewall/alias"
+                                            if PFSENSE_API_VERSION == "v2"
+                                            else f"{PFSENSE_URL}/api/v1/firewall/alias"
+                                        )
+                                        method = client.patch if PFSENSE_API_VERSION == "v2" else client.put
+                                        update = await method(
+                                            update_url,
+                                            headers=pfsense_headers(),
+                                            json={"id": target.get("id"), "name": PFSENSE_ALIAS, "type": "host", "address": addresses},
+                                        )
+                                        update.raise_for_status()
+                                        apply_url = (
+                                            f"{PFSENSE_URL}/api/v2/firewall/apply"
+                                            if PFSENSE_API_VERSION == "v2"
+                                            else f"{PFSENSE_URL}/api/v1/firewall/apply"
+                                        )
+                                        applied = await client.post(apply_url, headers=pfsense_headers())
+                                        applied.raise_for_status()
+                                    await r_client.srem("pfsense:ban_pending", *pending)
+                                    logger.info("[pfSense Batch %s] %s IP(s) sincronizado(s) com sucesso.", PFSENSE_API_VERSION, len(pending))
         except Exception as exc:
-            logger.error("[pfSense API Erro] %s", exc)
+            logger.error("[pfSense Batch Erro] %s", exc)
+        await asyncio.sleep(3)
 
 
 async def sync_pfsense_alias_remove(ips_to_remove: list[str]):
@@ -740,16 +926,67 @@ class RuntimeConfig(BaseModel):
     crowdsecEnabled: bool | None = None
     crowdsecSyncSeconds: int | None = None
     crowdsecBlockOnCapi: bool | None = None
+    maxPfsenseAliasIps: int | None = None
+    failOpenOnTimeout: bool | None = None
+    domainPolicies: list[dict] | None = None
 
 
 class DynamicRulesRequest(BaseModel):
     rules: list[dict]
 
 
+def match_domain_policy(host: str, url: str) -> dict | None:
+    hostname = (host or "").strip().lower().split(":", 1)[0]
+    req_path = ((url or "/").split("?", 1)[0] or "/").lower()
+    best_policy = None
+    best_domain_score = -1
+    best_prefix_len = -1
+
+    for policy in DOMAIN_POLICIES:
+        if not policy.get("enabled", True):
+            continue
+        pattern = str(policy.get("domainPattern") or "").strip().lower()
+        if not pattern:
+            continue
+
+        domain_score = -1
+        if pattern == "*":
+            domain_score = 1
+        elif pattern.startswith("*."):
+            suffix = pattern[2:]
+            if suffix and (hostname == suffix or hostname.endswith(f".{suffix}")):
+                domain_score = 2 + len(suffix)
+        elif hostname == pattern:
+            domain_score = 1000 + len(pattern)
+
+        if domain_score < 0:
+            continue
+
+        prefix = (str(policy.get("pathPrefix") or "/").strip() or "/").lower()
+        path_matches = (
+            prefix == "/"
+            or req_path == prefix
+            or req_path.startswith(prefix if prefix.endswith("/") else f"{prefix}/")
+        )
+        if not path_matches:
+            continue
+
+        if (
+            domain_score > best_domain_score
+            or (domain_score == best_domain_score and len(prefix) > best_prefix_len)
+        ):
+            best_policy = policy
+            best_domain_score = domain_score
+            best_prefix_len = len(prefix)
+
+    return best_policy
+
+
 def apply_runtime_config(values: dict) -> dict:
     global SHADOW_MODE, BLOCK_THRESHOLD, MIN_WARMUP_SAMPLES, BAN_TTL_SECONDS
     global PROTECT_PRIVATE_IPS, ALLOWLIST_CIDRS, SNMP_ENABLED, SNMP_HOST, SNMP_PORT
     global CROWDSEC_ENABLED, CROWDSEC_SYNC_SECONDS, CROWDSEC_BLOCK_ON_CAPI
+    global MAX_PFSENSE_ALIAS_IPS, FAIL_OPEN_ON_TIMEOUT, DOMAIN_POLICIES
     if "shadowMode" in values:
         SHADOW_MODE = bool(values["shadowMode"])
     if "blockThreshold" in values:
@@ -774,6 +1011,12 @@ def apply_runtime_config(values: dict) -> dict:
         CROWDSEC_SYNC_SECONDS = max(5, min(300, int(values["crowdsecSyncSeconds"])))
     if "crowdsecBlockOnCapi" in values:
         CROWDSEC_BLOCK_ON_CAPI = bool(values["crowdsecBlockOnCapi"])
+    if "maxPfsenseAliasIps" in values:
+        MAX_PFSENSE_ALIAS_IPS = max(100, min(20000, int(values["maxPfsenseAliasIps"])))
+    if "failOpenOnTimeout" in values:
+        FAIL_OPEN_ON_TIMEOUT = bool(values["failOpenOnTimeout"])
+    if "domainPolicies" in values and isinstance(values["domainPolicies"], list):
+        DOMAIN_POLICIES = [dict(item) for item in values["domainPolicies"][:64] if isinstance(item, dict)]
     return {
         "shadowMode": SHADOW_MODE,
         "blockThreshold": BLOCK_THRESHOLD,
@@ -788,6 +1031,9 @@ def apply_runtime_config(values: dict) -> dict:
         "crowdsecLapiUrl": CROWDSEC_LAPI_URL,
         "crowdsecSyncSeconds": CROWDSEC_SYNC_SECONDS,
         "crowdsecBlockOnCapi": CROWDSEC_BLOCK_ON_CAPI,
+        "maxPfsenseAliasIps": MAX_PFSENSE_ALIAS_IPS,
+        "failOpenOnTimeout": FAIL_OPEN_ON_TIMEOUT,
+        "domainPolicies": DOMAIN_POLICIES,
     }
 
 
@@ -828,24 +1074,34 @@ async def health():
     try:
         await r_client.ping()
         redis_ok = True
+        total_samples = int(await r_client.get("waf:stats:samples_seen") or samples_seen)
     except Exception:
         redis_ok = False
+        total_samples = samples_seen
     return {
         "status": "ok" if redis_ok else "degraded",
         "redis": redis_ok,
         "shadow_mode": SHADOW_MODE,
-        "samples_seen": samples_seen,
-        "model_ready": samples_seen >= MIN_WARMUP_SAMPLES,
+        "samples_seen": total_samples,
+        "model_ready": total_samples >= MIN_WARMUP_SAMPLES,
     }
 
 
 @app.get("/admin/state", dependencies=[Depends(verify_internal_secret)])
 async def admin_state():
     await r_client.ping()
+    await ensure_worker_synced(force=True)
     counters = await r_client.mget(
         "waf:stats:total", "waf:stats:allowed", "waf:stats:shadow", "waf:stats:blocked",
-        "waf:stats:traps", "waf:stats:latency_sum"
+        "waf:stats:traps", "waf:stats:latency_sum", "waf:stats:samples_seen", "waf:crowdsec:stats"
     )
+    total_samples = int(counters[6] or samples_seen)
+    cs_counts = crowdsec_decisions_cache
+    if counters[7]:
+        try:
+            cs_counts = json.loads(counters[7]).get("counts", crowdsec_decisions_cache)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
     bans = await r_client.zrange("pfsense:ban_expiries", 0, -1, withscores=True)
     ban_meta_map = await r_client.hgetall("waf:ban_meta") if bans else {}
     config_raw = await r_client.get("waf:runtime_config")
@@ -879,21 +1135,21 @@ async def admin_state():
         "status": "ok",
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "shadow_mode": SHADOW_MODE,
-        "samples_seen": samples_seen,
-        "model_ready": samples_seen >= MIN_WARMUP_SAMPLES,
+        "samples_seen": total_samples,
+        "model_ready": total_samples >= MIN_WARMUP_SAMPLES,
         "config": apply_runtime_config(json.loads(config_raw)) if config_raw else apply_runtime_config({}),
         "stats": {
             "totalRequests": int(counters[0] or 0),
             "allowedRequests": int(counters[1] or 0),
             "shadowAlerts": int(counters[2] or 0),
             "blockedRequests": int(counters[3] or 0),
-            "samplesLearned": samples_seen,
+            "samplesLearned": total_samples,
             "activeBans": len(enriched_bans),
             "snmpTrapsSent": int(counters[4] or 0),
             "avgLatencyMs": round(float(counters[5] or 0) / max(int(counters[0] or 0), 1), 2),
-            "modelReady": samples_seen >= MIN_WARMUP_SAMPLES,
+            "modelReady": total_samples >= MIN_WARMUP_SAMPLES,
             "activeDynamicRules": sum(1 for rule in rules if rule.get("enabled")),
-            "crowdsecDecisions": crowdsec_decisions_cache["total"] if CROWDSEC_ENABLED else 0,
+            "crowdsecDecisions": cs_counts.get("total", 0) if CROWDSEC_ENABLED else 0,
         },
         "bans": enriched_bans,
         "events": events,
@@ -936,13 +1192,26 @@ async def admin_integrations():
         except Exception as exc:
             pfsense_status = type(exc).__name__
 
+    cs_counts = crowdsec_decisions_cache
+    cs_last_sync = crowdsec_last_sync
+    cs_sync_err = crowdsec_sync_error
+    raw_cs_stats = await r_client.get("waf:crowdsec:stats")
+    if raw_cs_stats:
+        try:
+            parsed_cs = json.loads(raw_cs_stats)
+            cs_counts = parsed_cs.get("counts", cs_counts)
+            cs_last_sync = parsed_cs.get("lastSyncAt", cs_last_sync)
+            cs_sync_err = parsed_cs.get("error")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+
     if not CROWDSEC_ENABLED:
         cs_status = "disabled"
     elif not CROWDSEC_BOUNCER_KEY:
         cs_status = "missing_credentials"
-    elif crowdsec_sync_error:
-        cs_status = crowdsec_sync_error
-    elif crowdsec_last_sync:
+    elif cs_sync_err:
+        cs_status = cs_sync_err
+    elif cs_last_sync:
         cs_status = "ok"
     else:
         cs_status = "initializing"
@@ -954,11 +1223,11 @@ async def admin_integrations():
         "crowdsec": {
             "status": cs_status,
             "lapiUrl": CROWDSEC_LAPI_URL,
-            "activeDecisions": crowdsec_decisions_cache["total"] if CROWDSEC_ENABLED else 0,
-            "localDecisions": crowdsec_decisions_cache["local"] if CROWDSEC_ENABLED else 0,
-            "capiDecisions": crowdsec_decisions_cache["capi"] if CROWDSEC_ENABLED else 0,
-            "lastSyncAt": crowdsec_last_sync,
-            "error": crowdsec_sync_error,
+            "activeDecisions": cs_counts.get("total", 0) if CROWDSEC_ENABLED else 0,
+            "localDecisions": cs_counts.get("local", 0) if CROWDSEC_ENABLED else 0,
+            "capiDecisions": cs_counts.get("capi", 0) if CROWDSEC_ENABLED else 0,
+            "lastSyncAt": cs_last_sync,
+            "error": cs_sync_err,
         },
         "dynamicRules": {
             "configured": bool(DYNAMIC_RULES_URL),
@@ -1034,6 +1303,38 @@ async def update_runtime_config(req: RuntimeConfig):
         raise HTTPException(status_code=422, detail="snmpPort fora do intervalo permitido")
     if "crowdsecSyncSeconds" in values and not 5 <= values["crowdsecSyncSeconds"] <= 300:
         raise HTTPException(status_code=422, detail="crowdsecSyncSeconds fora do intervalo permitido")
+    if "maxPfsenseAliasIps" in values and not 100 <= values["maxPfsenseAliasIps"] <= 20000:
+        raise HTTPException(status_code=422, detail="maxPfsenseAliasIps fora do intervalo permitido")
+    if "domainPolicies" in values:
+        if not isinstance(values["domainPolicies"], list) or len(values["domainPolicies"]) > 64:
+            raise HTTPException(status_code=422, detail="domainPolicies excede o limite permitido")
+        sanitized_policies = []
+        for item in values["domainPolicies"]:
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=422, detail="Política por domínio inválida")
+            pattern = str(item.get("domainPattern") or "").strip().lower()
+            prefix = str(item.get("pathPrefix") or "/").strip() or "/"
+            mode = str(item.get("mode") or "inherit")
+            if not pattern or len(pattern) > 253 or not re.fullmatch(r"(\*|\*\.[a-z0-9.-]+|[a-z0-9.-]+)", pattern):
+                raise HTTPException(status_code=422, detail="domainPattern inválido")
+            if not prefix.startswith("/") or len(prefix) > 256:
+                raise HTTPException(status_code=422, detail="pathPrefix inválido")
+            if mode not in {"inherit", "shadow", "block", "bypass_ml"}:
+                raise HTTPException(status_code=422, detail="Modo de política inválido")
+            thr = item.get("blockThreshold")
+            if thr is not None:
+                thr = float(thr)
+                if not 0.4 <= thr <= 0.98:
+                    raise HTTPException(status_code=422, detail="blockThreshold da política fora dos limites")
+            sanitized_policies.append({
+                "id": str(item.get("id") or uuid.uuid4().hex[:8])[:64],
+                "domainPattern": pattern,
+                "pathPrefix": prefix,
+                "mode": mode,
+                "blockThreshold": thr,
+                "enabled": bool(item.get("enabled", True)),
+            })
+        values["domainPolicies"] = sanitized_policies
     if "allowlistCidrs" in values:
         try:
             for cidr in values["allowlistCidrs"]:
@@ -1044,7 +1345,10 @@ async def update_runtime_config(req: RuntimeConfig):
     merged = json.loads(current) if current else apply_runtime_config({})
     merged.update(values)
     await r_client.set("waf:runtime_config", json.dumps(merged))
+    await r_client.incr("waf:config_version")
     applied = apply_runtime_config(merged)
+    await sync_redis_lua_flags()
+    await ensure_worker_synced(force=True)
     return {"applied": True, "config": applied}
 
 
@@ -1071,7 +1375,9 @@ async def update_dynamic_rules(req: DynamicRulesRequest):
     if len(compiled) != sum(1 for rule in valid_rules if rule.get("enabled")):
         raise HTTPException(status_code=422, detail="Uma ou mais regras ativas falharam na validação")
     await r_client.set("waf:dynamic_rules", json.dumps(valid_rules))
+    await r_client.incr("waf:rules_version")
     DYNAMIC_VIRTUAL_PATCHES = compiled
+    await ensure_worker_synced(force=True)
     return {"applied": True, "active_rules": len(compiled)}
 
 
@@ -1110,6 +1416,7 @@ async def record_request_result(action: str, started_at: float, host: str = "", 
 @app.post("/analyze", dependencies=[Depends(verify_internal_secret)])
 async def analyze(req: RequestData, bg: BackgroundTasks):
     started_at = time.perf_counter()
+    await ensure_worker_synced(force=False)
     timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     event_id = req.request_id or uuid.uuid4().hex
     event_url = req.url.split("?", 1)[0][:2048]
@@ -1138,12 +1445,49 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
         await record_request_result("ALLOW", started_at, req.host, req.backend, event)
         return {"action": "ALLOW", "score": 0.0, "reason": "allowlist"}
 
+    matched_policy = match_domain_policy(req.host, req.url)
+    effective_shadow = (
+        True if (matched_policy and matched_policy.get("mode") == "shadow")
+        else False if (matched_policy and matched_policy.get("mode") == "block")
+        else SHADOW_MODE
+    )
+    effective_threshold = (
+        float(matched_policy["blockThreshold"])
+        if (matched_policy and matched_policy.get("blockThreshold") is not None)
+        else BLOCK_THRESHOLD
+    )
+
+    if not effective_shadow and await r_client.get(f"banned:{req.ip}"):
+        ban_reason = "IP Banido (Cache L7/pfSense)"
+        event = {
+            "id": event_id,
+            "timestamp": timestamp,
+            "ip": req.ip,
+            "method": req.method[:16],
+            "url": event_url,
+            "bodySize": max(req.content_length, 0),
+            "statusCode": 403,
+            "features": empty_features,
+            "baseAnomalyScore": 0.0,
+            "evasionBoost": 1.0,
+            "finalScore": 1.0,
+            "decision": "BLOCK",
+            "reason": ban_reason,
+            "matches": [],
+            "learned": False,
+            "warmupBlocked": False,
+            "latencyMs": round((time.perf_counter() - started_at) * 1000, 2),
+            "backend": req.backend,
+        }
+        await record_request_result("BLOCK", started_at, req.host, req.backend, event)
+        return {"action": "BLOCK", "score": 1.0, "reason": ban_reason}
+
     cs_decision = await crowdsec_lookup_decision(req.ip)
     if cs_decision:
         cs_origin = str(cs_decision.get("origin") or "crowdsec")
         cs_scenario = str(cs_decision.get("scenario") or "threat-intel")
         reason = f"CrowdSec:{cs_origin}:{cs_scenario}"
-        action = "SHADOW_ALERT" if SHADOW_MODE else "BLOCK"
+        action = "SHADOW_ALERT" if effective_shadow else "BLOCK"
         bg.add_task(trigger_snmp, req.ip, 1.0, reason, req.url)
         if action == "BLOCK":
             bg.add_task(ban_ip_pfsense, req.ip, reason, "crowdsec", 1.0)
@@ -1172,17 +1516,32 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
 
     features = await extract_features(req)
     await r_client.setex(f"feat:{req.request_id}", 30, json.dumps(features))
+    ml_features = {
+        "url_len": features["url_len"],
+        "params": features["params"],
+        "entropy": features["entropy"],
+        "body_len": features["body_len"],
+        "err_5m": features["err_5m"],
+        "rate_10s": features["rate_10s"],
+    }
 
     boost, reasons = iis_evasion_boost(req.url, req.body_sample, req.headers_sample)
-    score = min(model.score_one(features) + boost, 1.0)
-    model_ready = samples_seen >= MIN_WARMUP_SAMPLES
+    if features.get("auth_rate_60s", 0) > 12:
+        boost = min(boost + 0.55, 1.0)
+        reasons.append("AUTH_BRUTEFORCE_RATE")
+
+    raw_base_score = model.score_one(ml_features)
+    base_score = 0.0 if (matched_policy and matched_policy.get("mode") == "bypass_ml") else raw_base_score
+    score = min(base_score + boost, 1.0)
+    total_samples = int(await r_client.get("waf:stats:samples_seen") or samples_seen)
+    model_ready = total_samples >= MIN_WARMUP_SAMPLES
 
     action = "ALLOW"
     reason = ""
-    if score >= BLOCK_THRESHOLD:
+    if score >= effective_threshold:
         reason = "+".join(reasons[:2]) if reasons else "AI_Behavioral_Sequence"
         bg.add_task(trigger_snmp, req.ip, score, reason, req.url)
-        if SHADOW_MODE or (not model_ready and boost < 0.45):
+        if effective_shadow or (not model_ready and boost < 0.45):
             action = "SHADOW_ALERT"
         else:
             action = "BLOCK"
@@ -1204,7 +1563,7 @@ async def analyze(req: RequestData, bg: BackgroundTasks):
             "err5m": features["err_5m"],
             "rate10s": features["rate_10s"],
         },
-        "baseAnomalyScore": max(0.0, score - boost),
+        "baseAnomalyScore": base_score,
         "evasionBoost": boost,
         "finalScore": score,
         "decision": action,
@@ -1231,12 +1590,29 @@ async def learn(fb: FeedbackData):
         await pipe.execute()
         return {"learned": False}
 
-    if fb.status_code == 200 and fb.initial_score < 0.45 and cached_raw:
+    if fb.status_code == 200 and fb.initial_score < 0.35 and cached_raw:
         features = json.loads(cached_raw)
-        model.learn_one(features)
-        samples_seen += 1
+        if int(features.get("body_len", 0)) > 16384 or int(features.get("auth_rate_60s", 0)) > 3:
+            return {"learned": False}
+        pipe = r_client.pipeline()
+        pipe.incr(f"learn_quota:{fb.ip}")
+        pipe.expire(f"learn_quota:{fb.ip}", 60, nx=True)
+        learn_count, _ = await pipe.execute()
+        if int(learn_count) > 5:
+            return {"learned": False}
+
+        ml_features = {
+            "url_len": features["url_len"],
+            "params": features["params"],
+            "entropy": features["entropy"],
+            "body_len": features["body_len"],
+            "err_5m": features["err_5m"],
+            "rate_10s": features["rate_10s"],
+        }
+        model.learn_one(ml_features)
+        samples_seen = int(await r_client.incr("waf:stats:samples_seen"))
         if samples_seen % 100 == 0:
-            save_model(model)
+            save_model(model, samples_seen)
         return {"learned": True, "samples_seen": samples_seen}
 
     return {"learned": False}
@@ -1284,7 +1660,8 @@ async def unban_ip(req: UnbanRequest):
         raise HTTPException(status_code=502, detail="pfSense não confirmou a remoção do IP; Redis não foi alterado")
 
     pipe = r_client.pipeline()
-    pipe.delete(f"banned:{raw_ip}", f"err:{raw_ip}", f"rate:{raw_ip}")
+    pipe.delete(f"banned:{raw_ip}", f"err:{raw_ip}", f"rate:{raw_ip}", f"auth_rate:{raw_ip}", f"learn_quota:{raw_ip}")
+    pipe.srem("pfsense:ban_pending", raw_ip)
     pipe.zrem("pfsense:ban_expiries", raw_ip)
     pipe.hdel("crowdsec:bans", raw_ip)
     pipe.hdel("waf:ban_meta", raw_ip)
@@ -1301,6 +1678,7 @@ async def unban_ip(req: UnbanRequest):
         config = json.loads(current) if current else apply_runtime_config({})
         config["allowlistCidrs"] = [str(value) for value in ALLOWLIST_CIDRS]
         await r_client.set("waf:runtime_config", json.dumps(config))
+        await r_client.incr("waf:config_version")
 
     return {
         "unbanned": raw_ip,
@@ -1312,10 +1690,110 @@ async def unban_ip(req: UnbanRequest):
 `;
 
   const wafLua = `local http = require 'resty.http'
+local redis = require 'resty.redis'
 local cjson = require 'cjson.safe'
 local _M = {}
 
 local WAF_SECRET = '${config.internalSecretToken}'
+local ENGINE_TIMEOUT_MS = ${engineTimeoutMs}
+local DEFAULT_SHADOW_MODE = ${config.shadowMode ? 'true' : 'false'}
+local DEFAULT_FAIL_OPEN = ${config.failOpenOnTimeout ? 'true' : 'false'}
+local CROWDSEC_ENABLED = ${config.crowdsecEnabled ? 'true' : 'false'}
+local CROWDSEC_BLOCK_ON_CAPI = ${config.crowdsecBlockOnCapi ? 'true' : 'false'}
+local BODY_HEAD_LIMIT = 49152
+local BODY_TAIL_LIMIT = 16384
+local BODY_FULL_LIMIT = BODY_HEAD_LIMIT + BODY_TAIL_LIMIT
+
+local STATIC_EXT = {
+    css = true, js = true, mjs = true, png = true, jpg = true, jpeg = true,
+    gif = true, ico = true, svg = true, woff = true, woff2 = true, ttf = true,
+    eot = true, webp = true, avif = true, map = true
+}
+
+local function clip_header(val, max_len)
+    if not val then return '' end
+    if type(val) == 'table' then
+        val = table.concat(val, ', ')
+    end
+    local s = tostring(val)
+    if #s > max_len then
+        return string.sub(s, 1, max_len)
+    end
+    return s
+end
+
+local function sample_body_chunk(raw)
+    if not raw or raw == '' then return '' end
+    if #raw <= BODY_FULL_LIMIT then
+        return raw
+    end
+    return string.sub(raw, 1, BODY_HEAD_LIMIT) .. '\\n...WAF_TRUNCATED...\\n' .. string.sub(raw, -BODY_TAIL_LIMIT)
+end
+
+local function is_safe_static_request(method, uri, args, headers)
+    if method ~= 'GET' and method ~= 'HEAD' then return false end
+    local path_only = uri:match('^([^?]+)') or uri
+    local ext = path_only:lower():match('%.([a-z0-9]+)$')
+    if not ext or not STATIC_EXT[ext] then return false end
+    if uri:find('[;%%\\~]') or uri:find('%.%.', 1, true) then return false end
+    if args and not args:match('^[vV]=[a-zA-Z0-9._%-]+$') then return false end
+    local range_hdr = clip_header(headers['range'], 256)
+    if range_hdr:find(',', 1, true) then return false end
+    return true
+end
+
+local function check_redis_fast_block(ip)
+    local shadow_mode = DEFAULT_SHADOW_MODE
+    local fail_open = DEFAULT_FAIL_OPEN
+    local red = redis:new()
+    red:set_timeout(50)
+    local ok, err = red:connect('127.0.0.1', 6379)
+    if not ok then
+        ngx.log(ngx.WARN, '[wafbot] redis fast-path unavailable: ', err)
+        return false, shadow_mode, fail_open
+    end
+
+    local vals = red:mget(
+        'waf:shadow_mode',
+        'waf:fail_open',
+        'waf:has_shadow_policy',
+        'banned:' .. ip,
+        'crowdsec:suppressed:' .. ip
+    )
+    local cs_raw = CROWDSEC_ENABLED and red:hget('crowdsec:bans', ip) or nil
+    red:set_keepalive(60000, 128)
+
+    if type(vals) ~= 'table' then
+        return false, shadow_mode, fail_open
+    end
+    if vals[1] == '1' then
+        shadow_mode = true
+    elseif vals[1] == '0' then
+        shadow_mode = false
+    end
+    if vals[2] == '1' then
+        fail_open = true
+    elseif vals[2] == '0' then
+        fail_open = false
+    end
+    local has_shadow_policy = vals[3] == '1'
+    if shadow_mode or has_shadow_policy then
+        return false, shadow_mode, fail_open
+    end
+    if vals[4] and vals[4] ~= ngx.null then
+        return true, shadow_mode, fail_open
+    end
+    if CROWDSEC_ENABLED and (not vals[5] or vals[5] == ngx.null) and cs_raw and cs_raw ~= ngx.null then
+        local cs = cjson.decode(cs_raw)
+        if type(cs) == 'table' and tonumber(cs.expires_at or 0) > ngx.time() then
+            local origin = tostring(cs.origin or ''):upper()
+            if (origin ~= 'CAPI' and origin ~= 'LISTS') or CROWDSEC_BLOCK_ON_CAPI then
+                return true, shadow_mode, fail_open
+            end
+        end
+    end
+    return false, shadow_mode, fail_open
+end
 
 local function post_engine(path, payload, timeout_ms)
     local httpc = http.new()
@@ -1351,13 +1829,44 @@ function _M.inspect()
     local req_id = ngx.var.request_id
     ngx.ctx.waf_req_id = req_id
 
-    local body_sample = ''
+    local h = ngx.req.get_headers(40)
+    local raw_host = h['host']
+    if type(raw_host) == 'table' then
+        ngx.log(ngx.WARN, '[wafbot] rejected multiple Host headers')
+        return ngx.exit(ngx.HTTP_BAD_REQUEST)
+    end
+    local host_hdr = tostring(raw_host or ''):lower():match('^%s*(.-)%s*$')
+    if host_hdr == '' or not host_hdr:match('^[a-z0-9.:%-]+$') then
+        ngx.log(ngx.WARN, '[wafbot] rejected invalid Host header')
+        return ngx.exit(ngx.HTTP_BAD_REQUEST)
+    end
+    local host_name = host_hdr:match('^([^:]+)') or ''
+    local tls_sni = tostring(ngx.var.ssl_server_name or ''):lower()
+    if tls_sni ~= '' and host_name ~= tls_sni then
+        ngx.log(ngx.WARN, '[wafbot] Host mismatch with TLS SNI: ', host_name, ' vs ', tls_sni)
+        return ngx.exit(421)
+    end
+
+    local fast_blocked, _shadow_mode, fail_open = check_redis_fast_block(ngx.var.remote_addr)
+    if fast_blocked then
+        ngx.ctx.waf_skip_feedback = true
+        return ngx.exit(ngx.HTTP_FORBIDDEN)
+    end
+
     local method = ngx.req.get_method()
-    if method ~= 'GET' and method ~= 'HEAD' and method ~= 'OPTIONS' then
+    local uri = ngx.var.request_uri or '/'
+    local cl = tonumber(ngx.var.content_length) or 0
+    if cl == 0 and is_safe_static_request(method, uri, ngx.var.args, h) then
+        ngx.ctx.waf_skip_feedback = true
+        return
+    end
+
+    local body_sample = ''
+    if (method ~= 'GET' and method ~= 'HEAD' and method ~= 'OPTIONS') or cl > 0 then
         ngx.req.read_body()
         local raw = ngx.req.get_body_data()
         if raw then
-            body_sample = string.sub(raw, 1, 16384)
+            body_sample = sample_body_chunk(raw)
         else
             local body_file = ngx.req.get_body_file()
             if body_file then
@@ -1366,41 +1875,67 @@ function _M.inspect()
                     ngx.log(ngx.ERR, '[wafbot] request body temp file unavailable')
                     return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
                 end
-                body_sample = handle:read(16384) or ''
+                local file_size = handle:seek('end') or 0
+                handle:seek('set', 0)
+                if file_size <= BODY_FULL_LIMIT then
+                    body_sample = handle:read(BODY_FULL_LIMIT) or ''
+                else
+                    local head_part = handle:read(BODY_HEAD_LIMIT) or ''
+                    handle:seek('end', -BODY_TAIL_LIMIT)
+                    local tail_part = handle:read(BODY_TAIL_LIMIT) or ''
+                    body_sample = head_part .. '\\n...WAF_TRUNCATED...\\n' .. tail_part
+                end
                 handle:close()
-            elseif (tonumber(ngx.var.content_length) or 0) > 0 then
+            elseif cl > 0 then
                 ngx.log(ngx.ERR, '[wafbot] request body could not be read')
                 return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
             end
         end
     end
 
-    local h = ngx.req.get_headers(20)
     local headers_sample = table.concat({
-        'Range: ' .. tostring(h['range'] or ''),
-        'X-Original-URL: ' .. tostring(h['x-original-url'] or ''),
-        'X-Rewrite-URL: ' .. tostring(h['x-rewrite-url'] or ''),
+        'Host: ' .. clip_header(host_hdr, 255),
+        'User-Agent: ' .. clip_header(h['user-agent'], 512),
+        'Referer: ' .. clip_header(h['referer'], 512),
+        'Cookie: ' .. clip_header(h['cookie'], 1024),
+        'Authorization: ' .. clip_header(h['authorization'], 512),
+        'Content-Type: ' .. clip_header(h['content-type'], 256),
+        'Range: ' .. clip_header(h['range'], 512),
+        'X-Original-URL: ' .. clip_header(h['x-original-url'], 512),
+        'X-Rewrite-URL: ' .. clip_header(h['x-rewrite-url'], 512),
+        'X-HTTP-Method-Override: ' .. clip_header(h['x-http-method-override'], 128),
+        'X-Forwarded-Host: ' .. clip_header(h['x-forwarded-host'], 255),
     }, '\\n')
 
     local res = post_engine('/analyze', {
         request_id = req_id,
         ip = ngx.var.remote_addr,
         method = method,
-        url = ngx.var.request_uri,
-        content_length = tonumber(ngx.var.content_length) or 0,
+        url = uri,
+        content_length = cl,
         body_sample = body_sample,
         headers_sample = headers_sample,
         backend = ngx.var.waf_backend or 'unknown',
-        host = tostring(h['host'] or ngx.var.host or '')
-    }, 250)
+        host = host_hdr
+    }, ENGINE_TIMEOUT_MS)
 
     if not res or res.status ~= 200 or not res.body then
+        if fail_open then
+            ngx.log(ngx.ERR, '[wafbot] inspection engine unavailable; failing open')
+            ngx.ctx.waf_skip_feedback = true
+            return
+        end
         ngx.log(ngx.ERR, '[wafbot] inspection engine unavailable; failing closed')
         return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
     end
 
     local d = cjson.decode(res.body)
     if not d or (d.action ~= 'ALLOW' and d.action ~= 'BLOCK' and d.action ~= 'SHADOW_ALERT') then
+        if fail_open then
+            ngx.log(ngx.ERR, '[wafbot] invalid inspection response; failing open')
+            ngx.ctx.waf_skip_feedback = true
+            return
+        end
         ngx.log(ngx.ERR, '[wafbot] invalid inspection response; failing closed')
         return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
     end
@@ -1411,6 +1946,9 @@ function _M.inspect()
 end
 
 function _M.feedback()
+    if ngx.ctx.waf_skip_feedback then
+        return
+    end
     local req_id = ngx.ctx.waf_req_id or ngx.var.request_id
     local score = ngx.ctx.waf_score or 0.0
     local status_code = ngx.status
@@ -1435,6 +1973,7 @@ local _M = {}
 
 local BASE_DOMAINS_DIR = '/etc/ai-waf/certs/domains'
 local FALLBACK_DIR = '/etc/ai-waf/certs'
+local CERT_TTL_SECONDS = 60
 local cert_cache = {}
 
 local function read_file(path)
@@ -1446,21 +1985,23 @@ local function read_file(path)
 end
 
 local function load_pair(dir)
-    if cert_cache[dir] then
-        return cert_cache[dir]
+    local cached = cert_cache[dir]
+    local now = ngx.now()
+    if cached and (now - cached.loaded_at) < CERT_TTL_SECONDS then
+        return cached
     end
     local cert_pem = read_file(dir .. '/fullchain.pem')
     local key_pem = read_file(dir .. '/privkey.pem')
     if not cert_pem or not key_pem then
-        return nil
+        return cached
     end
     local cert_der, cerr = ssl.parse_pem_cert(cert_pem)
     local key_der, kerr = ssl.parse_pem_priv_key(key_pem)
     if not cert_der or not key_der then
         ngx.log(ngx.ERR, '[wafbot-sni] parse cert failed in ', dir, ': ', cerr or kerr)
-        return nil
+        return cached
     end
-    cert_cache[dir] = { cert = cert_der, key = key_der }
+    cert_cache[dir] = { cert = cert_der, key = key_der, loaded_at = now }
     return cert_cache[dir]
 end
 
@@ -1503,19 +2044,22 @@ return _M
       ? 'https://$host$request_uri'
       : `https://$host:${config.natPort1}$request_uri`;
 
-  const backend1SslDirectives =
-    config.iis1Protocol === 'https'
-      ? `            proxy_ssl_server_name on;
+  const buildBackendSslDirectives = (protocol: 'http' | 'https'): string => {
+    if (protocol !== 'https') return '';
+    if (config.internalProxyVerifyTls) {
+      return `            proxy_ssl_server_name on;
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 2;
+            proxy_ssl_trusted_certificate ${safeInternalCaPath};
+`;
+    }
+    return `            proxy_ssl_server_name on;
             proxy_ssl_verify off;
-`
-      : '';
+`;
+  };
 
-  const backend2SslDirectives =
-    config.iis2Protocol === 'https'
-      ? `            proxy_ssl_server_name on;
-            proxy_ssl_verify off;
-`
-      : '';
+  const backend1SslDirectives = buildBackendSslDirectives(config.iis1Protocol);
+  const backend2SslDirectives = buildBackendSslDirectives(config.iis2Protocol);
 
   const needsSecondListener =
     config.wafVip2 !== config.wafVip1 || config.natPort2 !== config.natPort1;
@@ -1542,10 +2086,15 @@ return _M
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
         limit_req zone=waf_rl burst=${Math.max(config.nginxRateLimitRps * 2, 20)} nodelay;
+        limit_conn waf_conn 40;
 
         access_by_lua_block { require('waf').inspect() }
 
         location / {
+            proxy_hide_header Strict-Transport-Security;
+            proxy_hide_header X-Content-Type-Options;
+            proxy_hide_header X-Frame-Options;
+            proxy_hide_header Referrer-Policy;
             proxy_pass ${config.iis2Protocol}://iis_backend_2;
 ${backend2SslDirectives}            proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -1572,7 +2121,11 @@ http {
     access_log /usr/local/openresty/nginx/logs/access.log combined;
     error_log /usr/local/openresty/nginx/logs/error.log warn;
     client_max_body_size ${config.nginxMaxBodyMb}m;
-    client_body_buffer_size 64k;
+    client_body_buffer_size 128k;
+    client_header_timeout 10s;
+    client_body_timeout 10s;
+    send_timeout 20s;
+    keepalive_timeout 30s 15s;
     server_tokens off;
 
     # Preserva WebSockets/SignalR + Keepalive para apps ASP.NET
@@ -1588,8 +2141,11 @@ http {
     proxy_read_timeout 120s;
     proxy_send_timeout 120s;
 
-    # Proteção base anti-flood antes da camada Python
+    # Proteção anti-flood & anti-Slowloris antes da camada Python
     limit_req_zone $binary_remote_addr zone=waf_rl:10m rate=${config.nginxRateLimitRps}r/s;
+    limit_conn_zone $binary_remote_addr zone=waf_conn:10m;
+    limit_req_status 429;
+    limit_conn_status 429;
 
     upstream iis_backend_1 {
         server ${config.iisIp}:${config.iis1Port};
@@ -1634,10 +2190,15 @@ http {
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
         limit_req zone=waf_rl burst=${Math.max(config.nginxRateLimitRps * 2, 20)} nodelay;
+        limit_conn waf_conn 40;
 
         access_by_lua_block { require('waf').inspect() }
 
         location / {
+            proxy_hide_header Strict-Transport-Security;
+            proxy_hide_header X-Content-Type-Options;
+            proxy_hide_header X-Frame-Options;
+            proxy_hide_header Referrer-Policy;
             proxy_pass ${config.iis1Protocol}://iis_backend_1;
 ${backend1SslDirectives}            proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -1708,6 +2269,7 @@ MIN_WARMUP_SAMPLES=${config.minWarmupSamples}
 BAN_TTL_SECONDS=${config.banTtlSeconds}
 MODEL_PATH=/var/lib/ai-waf/river_model.pkl
 INTERNAL_SECRET=${config.internalSecretToken}
+UVICORN_WORKERS=2
 # URL de sincronização de virtual patches CVE do Radar WafBot
 DYNAMIC_RULES_URL=http://127.0.0.1:3000/api/waf/rules.json
 
@@ -1721,7 +2283,7 @@ SNMP_HOST=${config.snmpHost}
 SNMP_PORT=${config.snmpPort}
 SNMP_COMMUNITY=${config.snmpCommunity}
 
-# Banimento Automático pfSense API
+# Banimento Automático pfSense API & Resiliência
 PFSENSE_ENABLED=${config.pfsenseEnabled ? 'true' : 'false'}
 PFSENSE_URL=${config.pfsenseUrl}
 PFSENSE_API_VERSION=${config.pfsenseApiVersion}
@@ -1729,6 +2291,11 @@ PFSENSE_CLIENT_ID=cole_aqui_o_client_id_se_v1
 PFSENSE_TOKEN=cole_aqui_a_api_key_ou_token
 PFSENSE_ALIAS=${config.pfsenseAlias}
 PFSENSE_VERIFY_TLS=${config.pfsenseVerifyTls ? 'true' : 'false'}
+MAX_PFSENSE_ALIAS_IPS=${config.maxPfsenseAliasIps}
+WAF_FAIL_OPEN=${config.failOpenOnTimeout ? 'true' : 'false'}
+WAF_ENGINE_TIMEOUT_MS=${engineTimeoutMs}
+INTERNAL_PROXY_VERIFY_TLS=${config.internalProxyVerifyTls ? 'true' : 'false'}
+INTERNAL_CA_PATH=${safeInternalCaPath}
 
 # CrowdSec Unificado (LAPI + Community Blocklist + WafBot Bouncer)
 CROWDSEC_ENABLED=${config.crowdsecEnabled ? 'true' : 'false'}
@@ -1855,7 +2422,7 @@ User=aiwaf
 Group=aiwaf
 WorkingDirectory=$DIR/app
 EnvironmentFile=$DIR/.env
-ExecStart=$DIR/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
+ExecStart=$DIR/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --workers \${UVICORN_WORKERS:-2}
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
@@ -1877,6 +2444,22 @@ if [ ! -f "/etc/ai-waf/certs/fullchain.pem" ] || [ ! -f "/etc/ai-waf/certs/privk
     chmod 600 /etc/ai-waf/certs/privkey.pem
     echo "    [DICA] Importe os ~20 certificados .pfx dos IIS com: ./import_iis_certs.sh /pasta/pfx/"
 fi
+
+echo "==> A configurar logrotate para OpenResty..."
+cat << 'LOGROTATE_EOF' > /etc/logrotate.d/wafbot-openresty
+/usr/local/openresty/nginx/logs/*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    sharedscripts
+    postrotate
+        [ -f /usr/local/openresty/nginx/logs/nginx.pid ] && kill -USR1 "$(cat /usr/local/openresty/nginx/logs/nginx.pid)" 2>/dev/null || true
+    endscript
+}
+LOGROTATE_EOF
 
 echo "==> A validar e aplicar configuração OpenResty..."
 cp nginx/nginx.conf /usr/local/openresty/nginx/conf/nginx.conf

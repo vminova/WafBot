@@ -301,6 +301,7 @@ function isValidCidr(value: string): boolean {
 const TOPOLOGY_CONFIG_FIELDS = new Set<keyof WafConfig>([
   'wanIp1', 'wanIp2', 'wafVip1', 'wafVip2', 'iisIp', 'iis2Ip', 'iis1Port', 'iis2Port',
   'iis1Protocol', 'iis2Protocol', 'natPort1', 'natPort2', 'wafLxcIp', 'adminLanCidr',
+  'engineTimeoutMs', 'internalProxyVerifyTls', 'internalCaPath',
 ]);
 
 const PRODUCTION_LIVE_CONFIG_FIELDS = new Set<keyof WafConfig>([
@@ -316,6 +317,9 @@ const PRODUCTION_LIVE_CONFIG_FIELDS = new Set<keyof WafConfig>([
   'crowdsecEnabled',
   'crowdsecSyncSeconds',
   'crowdsecBlockOnCapi',
+  'maxPfsenseAliasIps',
+  'failOpenOnTimeout',
+  'domainPolicies',
 ]);
 
 function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
@@ -335,6 +339,39 @@ function sanitizeConfigPatch(input: unknown): Partial<WafConfig> | null {
   if (safe.minWarmupSamples !== undefined && (safe.minWarmupSamples < 0 || safe.minWarmupSamples > 5000)) return null;
   if (safe.banTtlSeconds !== undefined && (safe.banTtlSeconds < 60 || safe.banTtlSeconds > 604800)) return null;
   if (safe.snmpPort !== undefined && (safe.snmpPort < 1 || safe.snmpPort > 65535)) return null;
+  if (safe.maxPfsenseAliasIps !== undefined && (!Number.isInteger(safe.maxPfsenseAliasIps) || safe.maxPfsenseAliasIps < 100 || safe.maxPfsenseAliasIps > 20000)) return null;
+  if (safe.engineTimeoutMs !== undefined && (!Number.isInteger(safe.engineTimeoutMs) || safe.engineTimeoutMs < 100 || safe.engineTimeoutMs > 2000)) return null;
+  if (safe.internalCaPath !== undefined && (safe.internalCaPath.length > 256 || !/^\/[a-zA-Z0-9._/-]+$/.test(safe.internalCaPath))) return null;
+  if (safe.domainPolicies !== undefined) {
+    if (!Array.isArray(safe.domainPolicies) || safe.domainPolicies.length > 64) return null;
+    const validModes = new Set(['inherit', 'shadow', 'block', 'bypass_ml']);
+    const normalizedPolicies = [];
+    for (const item of safe.domainPolicies) {
+      if (!item || typeof item !== 'object') return null;
+      const pattern = typeof item.domainPattern === 'string' ? item.domainPattern.trim().toLowerCase() : '';
+      const prefix = typeof item.pathPrefix === 'string' ? item.pathPrefix.trim() || '/' : '/';
+      const mode = typeof item.mode === 'string' ? item.mode : 'inherit';
+      if (!pattern || pattern.length > 253 || !/^(\*|\*\.[a-z0-9.-]+|[a-z0-9.-]+)$/.test(pattern)) return null;
+      if (!prefix.startsWith('/') || prefix.length > 256) return null;
+      if (!validModes.has(mode)) return null;
+      let blockThreshold: number | undefined = undefined;
+      if (item.blockThreshold !== undefined && item.blockThreshold !== null) {
+        if (typeof item.blockThreshold !== 'number' || !Number.isFinite(item.blockThreshold) || item.blockThreshold < 0.4 || item.blockThreshold > 0.98) {
+          return null;
+        }
+        blockThreshold = item.blockThreshold;
+      }
+      normalizedPolicies.push({
+        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : randomBytes(4).toString('hex'),
+        domainPattern: pattern,
+        pathPrefix: prefix,
+        mode: mode as 'inherit' | 'shadow' | 'block' | 'bypass_ml',
+        ...(blockThreshold !== undefined ? { blockThreshold } : {}),
+        enabled: item.enabled !== false,
+      });
+    }
+    safe.domainPolicies = normalizedPolicies;
+  }
   if (safe.crowdsecSyncSeconds !== undefined && (!Number.isInteger(safe.crowdsecSyncSeconds) || safe.crowdsecSyncSeconds < 5 || safe.crowdsecSyncSeconds > 300)) return null;
   if (safe.crowdsecLapiUrl !== undefined) {
     try {
@@ -860,6 +897,17 @@ async function startServer() {
       }
     }
 
+    let certList: ReturnType<typeof listCertificates>['certificates'] = [];
+    try {
+      certList = listCertificates().certificates;
+    } catch {
+      certList = [];
+    }
+    const expiredCerts = certList.filter((cert) => cert.daysRemaining !== null && cert.daysRemaining <= 0);
+    const expiring15dCerts = certList.filter(
+      (cert) => cert.daysRemaining !== null && cert.daysRemaining > 0 && cert.daysRemaining <= 15
+    );
+
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       observedAt: new Date().toISOString(),
@@ -874,6 +922,14 @@ async function startServer() {
           cisa: cveMonitorState.sourcesOk.cisa,
           nvd: cveMonitorState.sourcesOk.nvd,
           lastSync: cveMonitorState.lastSync,
+        },
+        certificates: {
+          total: certList.length,
+          expired: expiredCerts.length,
+          expiring15d: expiring15dCerts.length,
+          domainsSoon: [...expiredCerts, ...expiring15dCerts]
+            .slice(0, 5)
+            .map((cert) => ({ domain: cert.domain, daysRemaining: cert.daysRemaining })),
         },
         ai: {
           selected: selectedAi,

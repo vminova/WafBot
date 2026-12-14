@@ -101,6 +101,31 @@ const PRESETS: PresetScenario[] = [
     body: 'filtro=1 union select password from users',
   },
   {
+    id: 'sqli-cookie-header',
+    label: 'SQLi via Cookie / Comentários /* */',
+    ip: '45.142.120.88',
+    method: 'GET',
+    url: '/clientes/perfil.aspx',
+    body: '',
+    headerLine: "Cookie: session=abc' union/**/all/**/select @@version--",
+  },
+  {
+    id: 'xss-svg-ssti',
+    label: 'XSS <svg> + SSTI Ofuscado',
+    ip: '45.142.120.88',
+    method: 'POST',
+    url: '/comentario/novo.aspx',
+    body: '{"msg":"\\u003csvg onload=alert(1)\\u003e {{x.__class__.__mro__}}"}',
+  },
+  {
+    id: 'large-body-tail',
+    label: 'Padding > 64 KB + Payload no Final',
+    ip: '45.142.120.88',
+    method: 'POST',
+    url: '/api/importar',
+    body: `padding=${'A'.repeat(68000)}&q=1 union all select password from users`,
+  },
+  {
     id: 'crowdsec-capi',
     label: 'IP Reputação CrowdSec CAPI (Scanner)',
     ip: '185.220.101.42',
@@ -139,6 +164,7 @@ export function SimulatorView({
   onResetEngine,
 }: SimulatorViewProps) {
   const [ip, setIp] = useState('45.142.120.88');
+  const [host, setHost] = useState(state.config.domain || 'portal.empresa.pt');
   const [method, setMethod] = useState('GET');
   const [url, setUrl] = useState('/Scripts;.js/..%252fMachine.config');
   const [body, setBody] = useState('');
@@ -170,6 +196,7 @@ export function SimulatorView({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const headers: Record<string, string> = {};
+    if (host.trim()) headers.Host = host.trim();
     if (headerLine.includes(':')) {
       const idx = headerLine.indexOf(':');
       const k = headerLine.slice(0, idx).trim();
@@ -265,7 +292,20 @@ export function SimulatorView({
             </select>
           </div>
 
-          <div className="lg:col-span-7">
+          <div className="lg:col-span-3">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Host / Domínio (Políticas SNI)
+            </label>
+            <input
+              type="text"
+              value={host}
+              onChange={(e) => setHost(e.target.value)}
+              placeholder={state.config.domain}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+          </div>
+
+          <div className="lg:col-span-4">
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               URL / Request URI
             </label>
@@ -280,7 +320,7 @@ export function SimulatorView({
 
           <div className="lg:col-span-6">
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              Corpo do Pedido (opcional — amostrado até 16 KB pelo Lua)
+              Corpo do Pedido (opcional — amostrado 48 KB head + 16 KB tail pelo Lua)
             </label>
             <input
               type="text"

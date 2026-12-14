@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiFetch } from '../lib/apiClient.ts';
-import { ArrowRight, Play, Terminal, Unlock } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Play, Terminal, Unlock } from 'lucide-react';
 import type { WafTelemetryState } from '../types/waf.ts';
 
 interface OverviewViewProps {
@@ -10,7 +10,7 @@ interface OverviewViewProps {
   onRunWarmup: () => void;
   onToggleShadowMode: (shadowMode: boolean) => void;
   onUnbanIp: (ip: string, allowlist?: boolean) => Promise<void>;
-  onNavigate: (tab: 'simulator' | 'topology') => void;
+  onNavigate: (tab: 'simulator' | 'topology' | 'certs') => void;
 }
 
 interface MetricsSnapshot {
@@ -47,6 +47,12 @@ interface IntegrationSnapshot {
     };
     dynamicRules: { configured: boolean; lastSuccessAt: string | null; error: string | null };
     cveFeeds: { cisa: boolean; nvd: boolean; lastSync: string | null };
+    certificates?: {
+      total: number;
+      expired: number;
+      expiring15d: number;
+      domainsSoon: Array<{ domain: string; daysRemaining: number | null }>;
+    };
     ai: { configuredProviders: Array<{ id: string; label: string }>; usage: { dailyAnalyses: number; dailyLimit: number | null; monthlyAnalyses: number; monthlyLimit: number | null } };
   };
 }
@@ -314,9 +320,46 @@ export function OverviewView({
             </span>
             <span>Regras CVE: {integrations.services.dynamicRules.configured ? `configuradas${integrations.services.dynamicRules.lastSuccessAt ? ` · última sync ${new Date(integrations.services.dynamicRules.lastSuccessAt).toLocaleTimeString('pt-PT')}` : ' · à espera da primeira sync'}` : 'URL não configurada'}</span>
             <span>Feeds CISA/NVD: {integrations.services.cveFeeds.cisa ? 'CISA OK' : 'CISA indisponível'} / {integrations.services.cveFeeds.nvd ? 'NVD OK' : 'NVD indisponível'}</span>
+            <span>Certificados SNI: {integrations.services.certificates?.total ?? 0} instalados</span>
             <span>Chaves IA configuradas: {integrations.services.ai.configuredProviders.map((provider) => provider.label).join(', ') || 'nenhuma'}</span>
             <span>Limites IA: {integrations.services.ai.usage.dailyAnalyses}/{integrations.services.ai.usage.dailyLimit ?? '∞'} hoje · {integrations.services.ai.usage.monthlyAnalyses}/{integrations.services.ai.usage.monthlyLimit ?? '∞'} este mês</span>
           </div>
+
+          {integrations.services.certificates &&
+            (integrations.services.certificates.expired > 0 || integrations.services.certificates.expiring15d > 0) && (
+              <div className={`mt-4 flex flex-col gap-3 rounded-lg border px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between ${
+                integrations.services.certificates.expired > 0
+                  ? 'border-red-200 bg-red-50 text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'
+                  : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200'
+              }`}>
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <strong>Alerta Proativo SSL SNI:</strong>{' '}
+                    {integrations.services.certificates.expired > 0 && (
+                      <span>{integrations.services.certificates.expired} certificado(s) expirado(s). </span>
+                    )}
+                    {integrations.services.certificates.expiring15d > 0 && (
+                      <span>{integrations.services.certificates.expiring15d} certificado(s) expiram em ≤ 15 dias. </span>
+                    )}
+                    {integrations.services.certificates.domainsSoon.length > 0 && (
+                      <span className="font-mono text-[11px]">
+                        ({integrations.services.certificates.domainsSoon
+                          .map((item) => `${item.domain}: ${item.daysRemaining ?? '?'}d`)
+                          .join(', ')})
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('certs')}
+                  className="shrink-0 rounded-md border border-current/25 bg-white/80 px-3 py-1.5 text-xs font-medium hover:bg-white dark:bg-slate-900/60 dark:hover:bg-slate-900 whitespace-nowrap"
+                >
+                  Renovar Certificados (.pfx)
+                </button>
+              </div>
+            )}
         </section>
       )}
 

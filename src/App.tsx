@@ -66,6 +66,7 @@ const NAV_GROUPS: NavGroup[] = [
 const TOPOLOGY_FIELDS: Array<keyof WafConfig> = [
   'wanIp1', 'wanIp2', 'wafVip1', 'wafVip2', 'iisIp', 'iis2Ip', 'iis1Port', 'iis2Port',
   'iis1Protocol', 'iis2Protocol', 'natPort1', 'natPort2', 'wafLxcIp', 'adminLanCidr',
+  'engineTimeoutMs', 'internalProxyVerifyTls', 'internalCaPath',
 ];
 
 function pickTopologyConfig(config: Partial<WafConfig>): Partial<WafConfig> {

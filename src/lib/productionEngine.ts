@@ -153,6 +153,9 @@ export async function applyProductionConfig(config: Partial<WafConfig>): Promise
       crowdsecEnabled: config.crowdsecEnabled,
       crowdsecSyncSeconds: config.crowdsecSyncSeconds,
       crowdsecBlockOnCapi: config.crowdsecBlockOnCapi,
+      maxPfsenseAliasIps: config.maxPfsenseAliasIps,
+      failOpenOnTimeout: config.failOpenOnTimeout,
+      domainPolicies: config.domainPolicies,
     }),
   });
   if (!payload.applied) throw new Error('O motor não confirmou a aplicação da configuração.');

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { apiFetch } from '../lib/apiClient.ts';
-import { ArrowRight, CheckCircle2, Globe, Lock, RotateCcw, Server, Shield, ShieldCheck } from 'lucide-react';
+import { isIpInCidr } from '../lib/wafEngine.ts';
+import { AlertTriangle, ArrowRight, CheckCircle2, Globe, Lock, RotateCcw, Server, Shield, ShieldCheck } from 'lucide-react';
 import type { WafConfig } from '../types/waf.ts';
 
 interface NetworkTopologyCardProps {
@@ -102,6 +103,13 @@ export function NetworkTopologyCard({
   };
 
   const onUpdateConfig = updateDraft;
+  const overlappingAdminTargets = [
+    { label: 'VIP 1', ip: config.wafVip1 },
+    { label: 'VIP 2', ip: config.wafVip2 },
+    { label: 'IIS 1', ip: config.iisIp },
+    { label: 'IIS 2', ip: config.iis2Ip },
+  ].filter((entry) => isIpInCidr(entry.ip, config.adminLanCidr));
+
   const natRules = [
     {
       label: 'NAT 1 → IIS 1 (~10 DNS)',
@@ -358,7 +366,59 @@ export function NetworkTopologyCard({
                 className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Timeout Lua → Motor IA (ms)
+              </label>
+              <input
+                type="number"
+                min={100}
+                max={2000}
+                value={config.engineTimeoutMs ?? 350}
+                onChange={(e) => onUpdateConfig({ engineTimeoutMs: Number(e.target.value) || 350 })}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 tabular-nums dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                CA Interna PEM para IIS (quando verificação TLS ativa)
+              </label>
+              <input
+                type="text"
+                value={config.internalCaPath ?? '/etc/ai-waf/certs/internal-ca.pem'}
+                onChange={(e) => onUpdateConfig({ internalCaPath: e.target.value })}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-end">
+              <label className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={config.internalProxyVerifyTls ?? false}
+                  onChange={(e) => onUpdateConfig({ internalProxyVerifyTls: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+                <span>Verificar TLS dos IIS (proxy_ssl_verify)</span>
+              </label>
+            </div>
           </div>
+
+          {overlappingAdminTargets.length > 0 && (
+            <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <strong>Aviso de Segmentação Admin CIDR:</strong> A sub-rede{' '}
+                <span className="font-mono">{config.adminLanCidr}</span> inclui também{' '}
+                <span className="font-mono">
+                  {overlappingAdminTargets.map((item) => `${item.label} (${item.ip})`).join(', ')}
+                </span>
+                . Em produção, recomenda-se restringir o acesso da interface <span className="font-mono">:3443</span> apenas à sub-rede de gestão/VPN (ex: <span className="font-mono">10.0.200.0/24</span> ou IP fixo admin <span className="font-mono">/32</span>).
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -16,7 +16,7 @@ export interface EvasionMatch {
   label: string;
   weight: number;
   matchedToken: string;
-  category: 'IIS_EVASION' | 'PATH_TRAVERSAL' | 'INJECTION' | 'CONFIG_EXPOSURE';
+  category: 'IIS_EVASION' | 'PATH_TRAVERSAL' | 'INJECTION' | 'CONFIG_EXPOSURE' | 'ANOMALY';
 }
 
 export interface WafInspectionEvent {
@@ -39,6 +39,7 @@ export interface WafInspectionEvent {
   warmupBlocked: boolean;
   latencyMs: number;
   backend?: string;
+  host?: string;
 }
 
 export interface BannedIpEntry {
@@ -63,6 +64,15 @@ export interface SnmpTrapEntry {
   score: number;
   reason: string;
   url: string;
+}
+
+export interface DomainPolicyOverride {
+  id: string;
+  domainPattern: string;
+  pathPrefix: string;
+  mode: 'inherit' | 'shadow' | 'block' | 'bypass_ml';
+  blockThreshold?: number;
+  enabled: boolean;
 }
 
 export interface WafConfig {
@@ -97,6 +107,12 @@ export interface WafConfig {
   pfsenseApiVersion: 'v1' | 'v2';
   pfsenseAlias: string;
   pfsenseVerifyTls: boolean;
+  maxPfsenseAliasIps: number;
+  failOpenOnTimeout: boolean;
+  engineTimeoutMs: number;
+  internalProxyVerifyTls: boolean;
+  internalCaPath: string;
+  domainPolicies: DomainPolicyOverride[];
   nginxRateLimitRps: number;
   nginxMaxBodyMb: number;
   internalSecretToken: string;

@@ -2,6 +2,7 @@ import { Worker } from 'node:worker_threads';
 import type {
   ActionDecision,
   BannedIpEntry,
+  DomainPolicyOverride,
   DynamicPatchRule,
   EvasionMatch,
   SnmpTrapEntry,
@@ -43,6 +44,12 @@ export const DEFAULT_WAF_CONFIG: WafConfig = {
   pfsenseApiVersion: 'v2',
   pfsenseAlias: 'AI_WAF_BLOCKLIST',
   pfsenseVerifyTls: true,
+  maxPfsenseAliasIps: 1500,
+  failOpenOnTimeout: false,
+  engineTimeoutMs: 350,
+  internalProxyVerifyTls: false,
+  internalCaPath: '/etc/ai-waf/certs/internal-ca.pem',
+  domainPolicies: [],
   nginxRateLimitRps: 30,
   nginxMaxBodyMb: 16,
   internalSecretToken: 'waf_internal_9f4b8c2a1d7e',
@@ -81,6 +88,53 @@ function safeDecode(value: string, rounds = 2): string {
   }
   return current;
 }
+
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  amp: '&',
+  quot: '"',
+  apos: "'",
+};
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#([0-9]+);?/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&(lt|gt|amp|quot|apos);/gi, (full, name) => HTML_NAMED_ENTITIES[name.toLowerCase()] ?? full);
+}
+
+function normalizeForInspection(value: string, rounds = 3): string {
+  if (!value) return '';
+  let current = safeDecode(value.slice(0, 70_000), rounds);
+  current = decodeHtmlEntities(current);
+  current = current.replace(/\\u00([0-9a-fA-F]{2})/g, (_, hex) =>
+    String.fromCharCode(Number.parseInt(hex, 16))
+  );
+  current = current.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) =>
+    String.fromCharCode(Number.parseInt(hex, 16))
+  );
+  current = current.replace(/\/\*!(?:\d+)?([\s\S]*?)\*\//g, ' $1 ');
+  current = current.replace(/\/\*[\s\S]*?\*\//g, ' ');
+  return current;
+}
+
+const BODY_HEAD_LIMIT = 49_152;
+const BODY_TAIL_LIMIT = 16_384;
+const BODY_FULL_LIMIT = BODY_HEAD_LIMIT + BODY_TAIL_LIMIT;
+
+function sampleBody64k(body: string): string {
+  if (!body || body.length <= BODY_FULL_LIMIT) return body;
+  return `${body.slice(0, BODY_HEAD_LIMIT)}\n...WAF_TRUNCATED...\n${body.slice(-BODY_TAIL_LIMIT)}`;
+}
+
+const AUTH_PATH_REGEX = /\/(?:login|signin|sign-in|logon|auth|account\/login|token|oauth|admin)(?:\.[a-z0-9]+)?(?:$|[/?])/i;
 
 interface EvasionRule {
   id: string;
@@ -208,14 +262,40 @@ const EVASION_RULES: EvasionRule[] = [
     },
   },
   {
-    id: 'WEB-INJECTION-SQLI-XSS',
-    label: 'Payload SQLi / XSS / Command Injection',
+    id: 'WEB-INJECTION-SQLI',
+    label: 'Injeção SQL / Stacked / Time-Based',
     weight: 0.48,
     category: 'INJECTION',
-    test: (rawUrl, decodedUrl, body) => {
-      const target = `${rawUrl} ${decodedUrl} ${body}`;
+    test: (rawUrl, decodedUrl, body, headersText) => {
+      const target = `${rawUrl} ${decodedUrl} ${body} ${headersText}`;
       const m = target.match(
-        /(?:union\s+select|or\s+1\s*=\s*1|xp_cmdshell|<script[\s>]|onerror\s*=|\$\{jndi:|powershell\s+-e)/i
+        /(?:union\s+(?:all\s+)?select|waitfor\s+delay|pg_sleep\s*\(|sleep\s*\(\s*\d+|benchmark\s*\(|xp_cmdshell|sp_executesql|;\s*(?:exec|execute|drop\s+table|alter\s+table|shutdown)\b|information_schema\.(?:tables|columns)|convert\s*\(\s*int\s*,|(?:'|\b)or\s+['"]?\d+['"]?\s*=\s*['"]?\d+|\bor\s+1\s*=\s*1\b)/i
+      );
+      return m ? m[0] : null;
+    },
+  },
+  {
+    id: 'WEB-INJECTION-XSS',
+    label: 'XSS (<script>/<svg>/Event Handler/URI)',
+    weight: 0.48,
+    category: 'INJECTION',
+    test: (rawUrl, decodedUrl, body, headersText) => {
+      const target = `${rawUrl} ${decodedUrl} ${body} ${headersText}`;
+      const m = target.match(
+        /(?:<(?:script|svg|iframe|object|embed)[\s>/]|\bon(?:error|load|mouseover|focus|click|pointerenter)\s*=|(?:javascript|vbscript):|data:text\/html)/i
+      );
+      return m ? m[0] : null;
+    },
+  },
+  {
+    id: 'WEB-XXE-SSRF-SSTI-RCE',
+    label: 'XXE / SSRF Metadata / SSTI / JNDI / PowerShell',
+    weight: 0.55,
+    category: 'INJECTION',
+    test: (rawUrl, decodedUrl, body, headersText) => {
+      const target = `${rawUrl} ${decodedUrl} ${body} ${headersText}`;
+      const m = target.match(
+        /(?:<!(?:doctype|entity)[^>]*(?:system|public)\b|(?:file|php|gopher|dict):\/\/|169\.254\.169\.254|\{\{[^}]{1,120}(?:__class__|__mro__|cycler|joiner|lipsum|config\.items)[^}]{0,120}\}\}|\$\{jndi:|powershell\s+-e)/i
       );
       return m ? m[0] : null;
     },
@@ -240,14 +320,22 @@ export function detectIisEvasion(
   dynamicRules: DynamicPatchRule[] = []
 ): { boost: number; matches: EvasionMatch[] } {
   const decodedUrl = safeDecode(url, 3);
+  const normUrl = normalizeForInspection(url, 3);
+  const sampledBody = sampleBody64k(body);
+  const normBody = normalizeForInspection(sampledBody, 2);
   const headersText = Object.entries(headers)
     .map(([k, v]) => `${k}: ${v}`)
     .join('\n');
+  const normHeaders = normalizeForInspection(headersText, 2);
+  const combinedUrl = `${url} ${normUrl}`;
+  const combinedBody = `${sampledBody} ${normBody}`;
+  const combinedHeaders = `${headersText} ${normHeaders}`;
+
   const matches: EvasionMatch[] = [];
   let sumWeight = 0;
 
   for (const rule of EVASION_RULES) {
-    const token = rule.test(url, decodedUrl, body, headersText);
+    const token = rule.test(combinedUrl, decodedUrl, combinedBody, combinedHeaders);
     if (token) {
       matches.push({
         ruleId: rule.id,
@@ -266,12 +354,12 @@ export function detectIisEvasion(
       const rx = new RegExp(dyn.pattern, dyn.flags || 'i');
       const target =
         dyn.targetField === 'url'
-          ? `${url} ${decodedUrl}`
+          ? `${url} ${decodedUrl} ${normUrl}`
           : dyn.targetField === 'body'
-          ? body
+          ? combinedBody
           : dyn.targetField === 'headers'
-          ? headersText
-          : `${url} ${decodedUrl} ${body} ${headersText}`;
+          ? combinedHeaders
+          : `${url} ${decodedUrl} ${normUrl} ${combinedBody} ${combinedHeaders}`;
       const m = target.match(rx);
       if (m) {
         matches.push({
@@ -450,6 +538,55 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   return reserved.some((cidr) => isIpInCidr(ip, cidr));
 }
 
+export function matchDomainPolicy(
+  host: string,
+  url: string,
+  policies: DomainPolicyOverride[] = []
+): DomainPolicyOverride | null {
+  const hostname = (host || '').trim().toLowerCase().split(':')[0] ?? '';
+  const reqPath = ((url || '/').split('?')[0] || '/').toLowerCase();
+  let bestPolicy: DomainPolicyOverride | null = null;
+  let bestDomainScore = -1;
+  let bestPrefixLen = -1;
+
+  for (const policy of policies) {
+    if (!policy.enabled) continue;
+    const pattern = (policy.domainPattern || '').trim().toLowerCase();
+    if (!pattern) continue;
+
+    let domainScore = -1;
+    if (pattern === '*') {
+      domainScore = 1;
+    } else if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(2);
+      if (suffix && (hostname === suffix || hostname.endsWith(`.${suffix}`))) {
+        domainScore = 2 + suffix.length;
+      }
+    } else if (hostname === pattern) {
+      domainScore = 1000 + pattern.length;
+    }
+    if (domainScore < 0) continue;
+
+    const prefix = (policy.pathPrefix.trim() || '/').toLowerCase();
+    const pathMatches =
+      prefix === '/' ||
+      reqPath === prefix ||
+      reqPath.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`);
+    if (!pathMatches) continue;
+
+    if (
+      domainScore > bestDomainScore ||
+      (domainScore === bestDomainScore && prefix.length > bestPrefixLen)
+    ) {
+      bestPolicy = policy;
+      bestDomainScore = domainScore;
+      bestPrefixLen = prefix.length;
+    }
+  }
+
+  return bestPolicy;
+}
+
 export function isAllowlistedIp(ip: string, config: WafConfig): boolean {
   if (config.allowlistCidrs.some((cidr) => isIpInCidr(ip, cidr))) {
     return true;
@@ -555,8 +692,10 @@ export class WafbotEngine {
   private config: WafConfig;
   private scorer = new OnlineAnomalyScorer();
   private rateTimestamps = new Map<string, number[]>();
+  private authTimestamps = new Map<string, number[]>();
+  private learnTimestamps = new Map<string, number[]>();
   private errorTimestamps = new Map<string, number[]>();
-  private featureSnapshotCache = new Map<string, { features: WafFeatures; score: number }>();
+  private featureSnapshotCache = new Map<string, { features: WafFeatures; score: number; authRate60s: number }>();
   private bans = new Map<string, { reason: string; score: number; bannedAt: number; expiresAt: number; source: 'wafbot' | 'crowdsec' }>();
   private crowdsecSuppressed = new Set<string>();
   private events: WafInspectionEvent[] = [];
@@ -571,7 +710,11 @@ export class WafbotEngine {
   };
 
   constructor(initialConfig: WafConfig = DEFAULT_WAF_CONFIG) {
-    this.config = { ...initialConfig, allowlistCidrs: [...initialConfig.allowlistCidrs] };
+    this.config = {
+      ...initialConfig,
+      allowlistCidrs: [...initialConfig.allowlistCidrs],
+      domainPolicies: (initialConfig.domainPolicies ?? []).map((p) => ({ ...p })),
+    };
     this.seedInitialBaseline();
   }
 
@@ -656,13 +799,44 @@ export class WafbotEngine {
     const body = input.body || '';
     const headers = input.headers ?? {};
 
+    const isAuthPost = method === 'POST' && AUTH_PATH_REGEX.test(url);
+    let authRate60s = 0;
+    if (isAuthPost) {
+      const authList = (this.authTimestamps.get(ip) ?? []).filter((ts) => now - ts <= 60_000);
+      authList.push(now);
+      this.authTimestamps.set(ip, authList);
+      authRate60s = authList.length;
+    }
+
     const features = this.computeFeatures(ip, url, body, now);
-    const baseAnomalyScore = this.scorer.scoreOne(features);
-    const { boost: evasionBoost, matches } = detectIisEvasion(url, body, headers, this.dynamicRules);
+    const rawHost = headers.Host ?? headers.host ?? this.config.domain;
+    const matchedPolicy = matchDomainPolicy(rawHost, url, this.config.domainPolicies);
+    const rawBaseAnomalyScore = this.scorer.scoreOne(features);
+    const baseAnomalyScore = matchedPolicy?.mode === 'bypass_ml' ? 0 : rawBaseAnomalyScore;
+    const effectiveThreshold = matchedPolicy?.blockThreshold ?? this.config.blockThreshold;
+    const effectiveShadowMode =
+      matchedPolicy?.mode === 'shadow'
+        ? true
+        : matchedPolicy?.mode === 'block'
+        ? false
+        : this.config.shadowMode;
+    const detected = detectIisEvasion(url, body, headers, this.dynamicRules);
+    let evasionBoost = detected.boost;
+    const matches = [...detected.matches];
+    if (authRate60s > 12) {
+      evasionBoost = Number(Math.min(evasionBoost + 0.55, 1.0).toFixed(4));
+      matches.push({
+        ruleId: 'AUTH-BRUTEFORCE-RATE',
+        label: 'Brute-force em endpoint de autenticação (>12 POST/min)',
+        weight: 0.55,
+        matchedToken: `${authRate60s} POSTs/60s`,
+        category: 'ANOMALY',
+      });
+    }
     const finalScore = Number(Math.min(baseAnomalyScore + evasionBoost, 1.0).toFixed(4));
 
     const requestId = `req_${now}_${Math.random().toString(36).slice(2, 7)}`;
-    this.featureSnapshotCache.set(requestId, { features, score: finalScore });
+    this.featureSnapshotCache.set(requestId, { features, score: finalScore, authRate60s });
     if (this.featureSnapshotCache.size > 400) {
       const oldestKey = this.featureSnapshotCache.keys().next().value;
       if (oldestKey) this.featureSnapshotCache.delete(oldestKey);
@@ -691,14 +865,14 @@ export class WafbotEngine {
     if (allowlisted) {
       action = 'ALLOWLISTED';
       reason = matches.length > 0 ? 'Allowlist Protegida (Alerta Registado)' : 'IP em Allowlist / Rede Interna';
-    } else if (existingBan && !this.config.shadowMode) {
+    } else if (existingBan && !effectiveShadowMode) {
       action = 'BLOCK';
       reason = existingBan.source === 'crowdsec'
         ? existingBan.reason
         : `IP Banido no pfSense (${this.config.pfsenseAlias})`;
     } else if (crowdsecActiveHit) {
       reason = `CrowdSec:${crowdsecActiveHit.origin}:${crowdsecActiveHit.scenario}`;
-      if (this.config.shadowMode) {
+      if (effectiveShadowMode) {
         action = 'SHADOW_ALERT';
       } else {
         action = 'BLOCK';
@@ -712,7 +886,7 @@ export class WafbotEngine {
           });
         }
       }
-    } else if (finalScore >= this.config.blockThreshold) {
+    } else if (finalScore >= effectiveThreshold) {
       reason =
         matches.length > 0
           ? matches.map((m) => m.ruleId).slice(0, 2).join(' + ')
@@ -733,7 +907,7 @@ export class WafbotEngine {
         if (this.traps.length > 80) this.traps.pop();
       }
 
-      if (this.config.shadowMode) {
+      if (effectiveShadowMode) {
         action = 'SHADOW_ALERT';
       } else if (!modelReady && evasionBoost === 0) {
         // Cold-start guard: never auto-ban purely on behavioral score before warm-up completes
@@ -780,6 +954,7 @@ export class WafbotEngine {
       learned: false,
       warmupBlocked,
       latencyMs,
+      host: rawHost,
     };
 
     this.events.unshift(event);
@@ -817,7 +992,17 @@ export class WafbotEngine {
       return { learned: false };
     }
 
-    if (input.statusCode === 200 && cached && cached.score < 0.45) {
+    if (input.statusCode === 200 && cached && cached.score < 0.35) {
+      if (cached.features.bodyLen > 16_384 || cached.authRate60s > 3) {
+        return { learned: false };
+      }
+      const learnList = (this.learnTimestamps.get(input.ip) ?? []).filter((ts) => now - ts <= 60_000);
+      if (learnList.length >= 5) {
+        return { learned: false };
+      }
+      learnList.push(now);
+      this.learnTimestamps.set(input.ip, learnList);
+
       this.scorer.learnOne(cached.features);
       if (event) event.learned = true;
       return { learned: true };
@@ -849,6 +1034,9 @@ export class WafbotEngine {
       ...this.config,
       ...partial,
       allowlistCidrs: partial.allowlistCidrs ? [...partial.allowlistCidrs] : this.config.allowlistCidrs,
+      domainPolicies: partial.domainPolicies
+        ? partial.domainPolicies.map((p) => ({ ...p }))
+        : this.config.domainPolicies,
     };
     return this.config;
   }
@@ -858,6 +1046,8 @@ export class WafbotEngine {
     const removed = this.bans.delete(cleaned);
     this.errorTimestamps.delete(cleaned);
     this.rateTimestamps.delete(cleaned);
+    this.authTimestamps.delete(cleaned);
+    this.learnTimestamps.delete(cleaned);
     if (cleaned) {
       this.crowdsecSuppressed.add(cleaned);
     }
@@ -877,6 +1067,8 @@ export class WafbotEngine {
   reset(): void {
     this.scorer.reset();
     this.rateTimestamps.clear();
+    this.authTimestamps.clear();
+    this.learnTimestamps.clear();
     this.errorTimestamps.clear();
     this.featureSnapshotCache.clear();
     this.bans.clear();
